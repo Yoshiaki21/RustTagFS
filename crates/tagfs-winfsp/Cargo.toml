@@ -1,0 +1,25 @@
+[package]
+name = "tagfs-winfsp"
+description = "winfsp との接続（Windowsのみ）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+# 今は調査用の examples だけが使う。実装を始めるときに dependencies へ移す
+[target.'cfg(windows)'.dev-dependencies]
+winfsp.workspace = true
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winfsp = { workspace = true, features = ["build"] }

@@ -85,6 +85,9 @@
 | 隔離したKDE環境で Dolphin を自動操作する | `tools/investigate/` |
 | CI | `.github/workflows/ci.yml` |
 | Windows 版（フェーズ9）の準備と、最初の指示文 | `docs/windows版の始め方.md` |
+| Windows 版の指示書（Windows ではほかの文書より優先） | `docs/指示書-windows.md` |
+| エクスプローラー・IrfanView が出す呼び出し、共通部分が Windows でつまずく点 | `docs/windows調査.md` |
+| 呼び出しを記録する調査用の仮想ドライブ / それを操作する台本 | `crates/tagfs-winfsp/examples/probe.rs`、`tools/investigate/windows/` |
 | 現行版の仕様を確認する（読むだけ） | `/home/lucifar/GitHub/TagFS/` |
 
 ### 4. 設計方針・規約
@@ -180,6 +183,9 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 - `xmp_toolkit` は途中で切れたXMLを空のXMPとして受け入れる。`xmp::parse` で先に検査している
 - 画像とタグの番号は inode に使うので使い回さない（DBは `AUTOINCREMENT`）
 - 元フォルダの画像が0枚になったら、ドライブ未接続とみなして起動しない（DBの記録を守るため）。読めない場所があるときも記録を消さない
+- 今の共通部分は、Windows ではタグを書けない（元の画像を開いたまま `persist` で置き換えるため）。直し方は `docs/指示書-windows.md`
+- Windows では、日時の変更と fsync に書き込み用のハンドルがいる。読み取り専用で開くと拒否される
+- `.ps1` は BOM 付き UTF-8 で保存する（Windows PowerShell 5.1 が日本語を読み違えるため）。変数名は大文字小文字を区別しない
 - 現行版の不具合（指示書13章）を引き継がない
 
 ### 7. 変更履歴（任意）
