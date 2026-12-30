@@ -210,6 +210,17 @@ mod tests {
     }
 
     #[test]
+    fn 透明色だけが違うPNGは別の画像とみなす() {
+        let with = |c: &[u8]| png(30, 20, 1, 100, &[png_chunk(b"tRNS", c)]);
+        let hashes = [
+            hash(&with(&[0; 6])),
+            hash(&with(&[0, 1, 0, 1, 0, 1])),
+            hash(&png(30, 20, 1, 100, &[])),
+        ];
+        assert!(hashes[0] != hashes[1] && hashes[0] != hashes[2] && hashes[1] != hashes[2]);
+    }
+
+    #[test]
     fn アニメーションPNGは本体だけで比べない() {
         let f = save(&png(8, 8, 1, 100, &[png_chunk(b"acTL", &[0; 8])]));
         assert_eq!(body_hash(f.path()).unwrap(), None);

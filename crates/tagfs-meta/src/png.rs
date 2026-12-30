@@ -12,7 +12,7 @@ impl Container for Png {
     fn parse(&self, src: &mut Source<'_>) -> Result<Layout> {
         let mut at = SIGNATURE.len() as u64;
         let mut size = None;
-        // 本体は IHDR・PLTE・IDAT。IDAT の分割の仕方に左右されないよう、区切りは種類の変わり目だけに入れる
+        // 本体は IHDR・PLTE・tRNS・IDAT。IDAT の分割の仕方に左右されないよう、区切りは種類の変わり目だけに入れる
         let mut head = Vec::new();
         let mut data = vec![Part::Mark(b"IDAT".to_vec())];
         let mut animated = false;
@@ -39,8 +39,9 @@ impl Container for Png {
                     head.push(Part::Mark(b"IHDR".to_vec()));
                     head.push(Part::Range { offset: body, len });
                 }
-                b"PLTE" => {
-                    let mut mark = b"PLTE".to_vec();
+                // tRNS は透明色。これだけが違う画像を同じとみなさないよう、本体に含める
+                b"PLTE" | b"tRNS" => {
+                    let mut mark = kind.to_vec();
                     mark.extend_from_slice(&len.to_be_bytes());
                     head.push(Part::Mark(mark));
                     head.push(Part::Range { offset: body, len });

@@ -19,8 +19,9 @@ use crate::{Error, Result, TagName};
 const VERSION: i64 = 1;
 
 const SCHEMA: &str = "
+-- 番号は inode に使うので、消した画像やタグの番号を使い回さない（AUTOINCREMENT）
 CREATE TABLE images (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     path TEXT NOT NULL UNIQUE,      -- 元フォルダからの相対パス（区切りは /）
     name TEXT NOT NULL UNIQUE,      -- 仮想フォルダでの名前
     size INTEGER NOT NULL,
@@ -31,7 +32,7 @@ CREATE TABLE images (
     body_hash BLOB                  -- 必要になってから計算する
 );
 CREATE INDEX images_body ON images (format, width, height, body_len);
-CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE);
+CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE);
 CREATE TABLE image_tags (
     image_id INTEGER NOT NULL REFERENCES images (id) ON DELETE CASCADE,
     tag_id INTEGER NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
