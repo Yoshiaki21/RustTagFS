@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub struct Env {
     pub dir: tempfile::TempDir,
@@ -115,4 +116,34 @@ pub fn names(path: &Path) -> Vec<String> {
         .collect();
     v.sort();
     v
+}
+
+/// 条件が成り立つまで待つ。名前の変更は、応答した後に別のスレッドからカーネルへ伝わるため。
+pub fn until(what: &str, ok: impl Fn() -> bool) {
+    let limit = Instant::now() + Duration::from_secs(10);
+    while !ok() {
+        assert!(Instant::now() < limit, "{what}");
+        std::thread::yield_now();
+    }
+}
+
+/// 元フォルダの中の、このフォルダより下にあるファイル。
+pub fn files(e: &Env, dir: &str) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for f in fs::read_dir(dir).into_iter().flatten() {
+            let p = f.unwrap().path();
+            if p.is_dir() { walk(&p, out) } else { out.push(p) }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&e.src(dir), &mut out);
+    out
+}
+
+pub fn trash(e: &Env) -> Vec<PathBuf> {
+    files(e, ".trash")
+}
+
+pub fn errno(r: std::io::Result<()>) -> i32 {
+    r.unwrap_err().raw_os_error().unwrap()
 }

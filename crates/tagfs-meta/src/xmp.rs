@@ -39,11 +39,12 @@ fn read(packet: &[u8]) -> Result<XmpMeta, ()> {
 pub(crate) fn update(current: Option<&[u8]>, to: &TagUpdate) -> Result<Vec<u8>, ()> {
     // 登録していない名前空間の項目は、読むことも消すこともできない
     XmpMeta::register_namespace(NAMESPACE, "rusttagfs").map_err(|_| ())?;
+    let backup = to.backup.filter(|b| current != Some(*b));
     let current = current.map(read).transpose()?;
-    // 印が消えていて、印付きの控えがあれば、編集で XMP が消されたとみなして控えから引き継ぐ
+    // 印が消えていれば、編集で XMP が消されたとみなして控えから引き継ぐ
     let backup = match &current {
-        Some(c) if is_managed(c) => None,
-        _ => to.backup.and_then(|b| read(b).ok()).filter(is_managed),
+        Some(c) if is_managed(c) && !to.always_restore => None,
+        _ => backup.and_then(|b| read(b).ok()),
     };
     let mut meta = match (current, backup) {
         (Some(c), Some(b)) => merge(b, &c)?,

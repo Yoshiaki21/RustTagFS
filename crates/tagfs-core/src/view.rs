@@ -24,6 +24,8 @@ pub enum Node {
     Tagged,
     Folder(FolderId),
     Image(FolderId, ImageId),
+    /// 外から書き込まれている途中のファイル。番号はマウントしている間だけ有効
+    Upload(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +52,8 @@ impl Node {
             Self::Root | Self::Tagged | Self::Folder(FolderId::Untagged) => Self::Root,
             Self::Folder(FolderId::Tag(_)) => Self::Tagged,
             Self::Image(folder, _) => Self::Folder(folder),
+            // フォルダではないので、親を聞かれることはない
+            Self::Upload(_) => Self::Root,
         }
     }
 }
@@ -61,6 +65,17 @@ impl Image {
             return vec![FolderId::Untagged];
         }
         self.tags.iter().map(|t| FolderId::Tag(*t)).collect()
+    }
+
+    pub(crate) fn is_in(&self, folder: FolderId) -> bool {
+        match folder {
+            FolderId::Untagged => self.is_untagged(),
+            FolderId::Tag(t) => self.tags.contains(&t),
+        }
+    }
+
+    pub(crate) fn nodes(&self, id: ImageId) -> Vec<Node> {
+        self.folders().into_iter().map(|f| Node::Image(f, id)).collect()
     }
 }
 
@@ -86,7 +101,7 @@ impl Index {
                 .filter(|id| TagName::parse(name).is_ok_and(|n| self.tag_name(*id).is_some_and(|t| **t == *n.as_str())))
                 .map(|id| Node::Folder(FolderId::Tag(id))),
             Node::Folder(id) => self.folder(id)?.get(name).map(|image| Node::Image(id, image)),
-            Node::Image(..) => None,
+            Node::Image(..) | Node::Upload(_) => None,
         }
     }
 
@@ -119,7 +134,7 @@ impl Index {
                 };
                 Some(self.folder(id)?.entries().iter().map(entry).collect())
             }
-            Node::Image(..) => None,
+            Node::Image(..) | Node::Upload(_) => None,
         }
     }
 
@@ -133,6 +148,7 @@ impl Index {
                 size: i.size,
                 mtime: i.shown_time(),
             }),
+            Node::Upload(_) => None,
         }
     }
 }

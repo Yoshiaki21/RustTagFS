@@ -13,7 +13,8 @@ use crate::db::{Db, Loaded, Record};
 use crate::index::{Image, ImageId, Index};
 use crate::queue::Queue;
 use crate::scan::{Found, scan};
-use crate::{Error, FolderId, Result, names, tags};
+use crate::upload::{self, Uploads};
+use crate::{Error, FolderId, Node, Result, names, tags};
 
 /// 起動時に行ったことの件数と時間。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -34,6 +35,8 @@ pub struct StartReport {
     pub hidden: usize,
     /// 読めなかった場所の数
     pub scan_errors: usize,
+    /// 前回の書き込みの途中で残っていて、`.rusttagfs/failed/` へ移したファイル
+    pub leftovers: usize,
     pub load_time: Duration,
     pub scan_time: Duration,
     pub read_time: Duration,
@@ -43,13 +46,17 @@ pub struct StartReport {
 
 /// 変更をカーネルへ伝える相手。
 pub trait Listener: Send + Sync {
-    /// 画像のファイルを差し替えた。大きさと中身のキャッシュを捨てること。呼び出しは、伝え終わるまで戻らないこと。
-    fn rewritten(&self, id: ImageId, folders: &[FolderId]);
+    /// 中身が変わった。大きさと中身のキャッシュを捨てること。呼び出しは、伝え終わるまで戻らないこと。
+    fn rewritten(&self, nodes: &[Node]);
+    /// 大きさのキャッシュだけを捨てること。FUSE の応答中に呼ばれるので、中身のキャッシュには触らないこと
+    /// （読み込み中のページを待つと、それに応答するスレッドがなくなって固まることがある）。
+    fn forget_size(&self, nodes: &[Node]);
     /// フォルダのこの名前について、覚えていることを捨てること。FUSE の応答中に呼ばれるので、待たずに戻ること。
     fn changed_name(&self, folder: FolderId, name: &str);
 }
 
 /// ロックは「画像ごとのロック（queue）→ DB → 索引」の順に取る。索引を持ったまま、ほかを取らない。
+/// 索引を変えるときは、必ずDBのロックも取る。
 pub struct Library {
     root: PathBuf,
     db: Mutex<Db>,
@@ -57,6 +64,7 @@ pub struct Library {
     pub(crate) queue: Queue,
     pub(crate) writer: Writer,
     listener: OnceLock<Box<dyn Listener>>,
+    pub(crate) uploads: Uploads,
 }
 
 /// 調べ直しが必要な画像。
@@ -73,6 +81,7 @@ impl Library {
         let mut clock = Instant::now();
         let mut lap = || std::mem::replace(&mut clock, Instant::now()).elapsed();
 
+        report.leftovers = upload::recover(root)?;
         let mut db = Db::open(db_path)?;
         let Loaded {
             tags: mut tag_rows,
@@ -202,6 +211,7 @@ impl Library {
             queue: Queue::new(pending),
             writer: Writer::new(exiftool),
             listener: OnceLock::new(),
+            uploads: Uploads::default(),
         };
         Ok((library, report))
     }

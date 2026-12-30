@@ -14,6 +14,7 @@ const TAG_BITS: u32 = 24;
 /// 種類を表す最上位の2ビット
 const TAG: u64 = 1 << 62;
 const IMAGE: u64 = 2 << 62;
+const UPLOAD: u64 = 3 << 62;
 
 /// 桁に収まらない番号は `None`（画像2700億枚、タグ1600万個まで）。
 pub(crate) fn encode(node: Node) -> Option<INodeNo> {
@@ -30,6 +31,7 @@ pub(crate) fn encode(node: Node) -> Option<INodeNo> {
             let image = u64::try_from(image).ok().filter(|i| *i < 1 << IMAGE_BITS)?;
             IMAGE | tag_number(folder)? << IMAGE_BITS | image
         }
+        Node::Upload(id) => UPLOAD | id,
     }))
 }
 
@@ -39,6 +41,7 @@ pub(crate) fn decode(ino: INodeNo) -> Option<Node> {
         ROOT => Some(Node::Root),
         TAGGED => Some(Node::Tagged),
         UNTAGGED => Some(Node::Folder(FolderId::Untagged)),
+        n if n & UPLOAD == UPLOAD => Some(Node::Upload(n & !UPLOAD)),
         n if n & IMAGE != 0 => {
             let folder = match low(TAG_BITS, n >> IMAGE_BITS) {
                 0 => FolderId::Untagged,
@@ -66,7 +69,7 @@ mod tests {
             FolderId::Tag(2),
             FolderId::Tag(tag),
         ];
-        let mut nodes = vec![Node::Root, Node::Tagged];
+        let mut nodes = vec![Node::Root, Node::Tagged, Node::Upload(1), Node::Upload(1 << 40)];
         for f in folders {
             nodes.push(Node::Folder(f));
             nodes.extend([1, 2, 3, image].map(|i| Node::Image(f, i)));

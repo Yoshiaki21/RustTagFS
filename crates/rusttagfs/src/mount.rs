@@ -39,7 +39,18 @@ pub fn run(source: &Path, mount_point: &Path) -> Result<(), String> {
             waiting.wait_writes();
             match unmounter.unmount() {
                 Ok(()) => {
+                    let n = waiting.receiving();
+                    if n > 0 {
+                        say(
+                            io::stderr(),
+                            &format!("書き込み中のファイル {n} 個を待っています（もう一度止めると待たずに終わります）"),
+                        );
+                    }
                     let _ = unmounted.send(Ok(()));
+                    // もう一度合図が来たら、受け取りを打ち切る
+                    if signals.forever().next().is_some() {
+                        waiting.close_uploads();
+                    }
                     break;
                 }
                 Err(e) => say(
@@ -49,6 +60,16 @@ pub fn run(source: &Path, mount_point: &Path) -> Result<(), String> {
             }
         }
     });
+    if report.leftovers > 0 {
+        say(
+            io::stderr(),
+            &format!(
+                "前回の書き込みの途中で残ったファイル {} 個を {} へ移しました",
+                report.leftovers,
+                source.join(".rusttagfs/failed").display()
+            ),
+        );
+    }
     say(
         io::stdout(),
         &format!(
@@ -57,8 +78,16 @@ pub fn run(source: &Path, mount_point: &Path) -> Result<(), String> {
             report.images
         ),
     );
-    std::thread::spawn(move || finished.send(mounted.run()));
+    let receiving = library.clone();
+    std::thread::spawn(move || {
+        let result = mounted.run();
+        receiving.close_uploads();
+        finished.send(result)
+    });
     let result = wait.recv().unwrap_or(Ok(()));
+    // 書き込み中のソフトだけは待つ。途中で切ると、そのデータが使えなくなる
+    library.wait_uploads();
+    library.close_uploads();
     // 合図を使わずにアンマウントされた場合のために、残りを書く
     let left = writers.finish();
     result.map_err(|e| format!("マウントが異常終了しました: {e}"))?;

@@ -2,9 +2,10 @@
 //!
 //! どの操作も、DBに記録してから索引を変え、変わった名前を伝える。画像へのタグの書き込みは `queue` に任せる。
 
-use std::fs::{self, File};
+use std::collections::HashSet;
+use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tagfs_meta::{Format, MetaError};
@@ -13,7 +14,6 @@ use uuid::Uuid;
 
 use crate::db::Db;
 use crate::index::{Image, ImageId, TagId};
-use crate::scan::mtime_nanos;
 use crate::{FolderId, Library, Node, TRASH_DIR, TagError, TagName, is_target, names};
 
 #[derive(Debug, thiserror::Error)]
@@ -52,36 +52,23 @@ impl From<MetaError> for OpError {
     }
 }
 
-type Result<T> = std::result::Result<T, OpError>;
-
-/// 開いた画像。持っている間、この画像は書き換えられない。
-pub struct ImageFile {
-    library: Arc<Library>,
-    id: ImageId,
-    pub file: File,
-    /// 索引にある大きさと更新時刻のままか。真なら、前に読んだ内容を使い回せる
-    pub unchanged: bool,
-}
-
-impl Drop for ImageFile {
-    fn drop(&mut self) {
-        self.library.queue.closed(self.id);
-    }
-}
+pub(crate) type Result<T> = std::result::Result<T, OpError>;
 
 /// 画像1枚の変更。
-struct Change {
-    id: ImageId,
-    old: Image,
-    new: Image,
+pub(crate) struct Change {
+    pub id: ImageId,
+    pub old: Image,
+    pub new: Image,
 }
 
 impl Library {
     fn find(&self, parent: Node, name: &str) -> Result<Node> {
-        self.index().lookup(parent, name).ok_or(OpError::NotFound)
+        self.lookup(parent, name)
+            .map(|n| self.resolve(n))
+            .ok_or(OpError::NotFound)
     }
 
-    fn image_at(&self, node: Node) -> Result<(FolderId, ImageId, Image)> {
+    pub(crate) fn image_at(&self, node: Node) -> Result<(FolderId, ImageId, Image)> {
         let Node::Image(folder, id) = node else {
             return Err(OpError::Denied);
         };
@@ -89,13 +76,13 @@ impl Library {
     }
 
     /// 画像の変更を確定する。`more` で、同じトランザクションに変更を足せる。
-    fn apply(
+    pub(crate) fn apply(
         &self,
         db: &mut Db,
         changes: Vec<Change>,
         more: impl FnOnce(&crate::db::Tx) -> crate::Result<()>,
     ) -> Result<()> {
-        let mut write = Vec::new();
+        let mut write = HashSet::new();
         let tx = db.transaction()?;
         for c in &changes {
             // タグの名前の変更は、画像の記録には現れない。場所と名前だけの変更でなければ書く
@@ -103,11 +90,14 @@ impl Library {
             let only_moved = same && (c.old.path != c.new.path || c.old.name != c.new.name);
             tx.change(c.id, &c.new, !only_moved)?;
             if !only_moved {
-                write.push(c.id);
+                write.insert(c.id);
             }
         }
         more(&tx)?;
         tx.commit()?;
+        for c in changes.iter().filter(|c| write.contains(&c.id)) {
+            self.queue.notify(c.id, c.old.nodes(c.id));
+        }
         self.queue.push(write);
         let mut gone = Vec::new();
         {
@@ -151,7 +141,7 @@ impl Library {
     pub fn remove_folder(&self, parent: Node, name: &str) -> Result<()> {
         let id = match self.find(parent, name)? {
             Node::Folder(FolderId::Tag(id)) => id,
-            Node::Image(..) => return Err(OpError::NotFolder),
+            Node::Image(..) | Node::Upload(_) => return Err(OpError::NotFolder),
             _ => return Err(OpError::Denied),
         };
         let mut db = self.db();
@@ -191,7 +181,21 @@ impl Library {
 
     /// 画像を消す。タグフォルダではそのタグを外し、`タグなし` では元の画像を `.trash/` へ移す。
     pub fn remove_file(&self, parent: Node, name: &str) -> Result<()> {
-        let node = self.find(parent, name)?;
+        let node = loop {
+            match self.find(parent, name)? {
+                // 確定と重なったら、確定した後の画像として調べ直す
+                Node::Upload(id) => {
+                    if self.remove_upload(id)? {
+                        return Ok(());
+                    }
+                }
+                node => break node,
+            }
+        };
+        self.remove_image(node)
+    }
+
+    pub(crate) fn remove_image(&self, node: Node) -> Result<()> {
         let (folder, id, _) = self.image_at(node)?;
         match folder {
             FolderId::Untagged => self.trash(node),
@@ -220,11 +224,7 @@ impl Library {
         if !image.is_untagged() {
             return Err(OpError::NotFound);
         }
-        let now = jiff::Zoned::now();
-        let dir = self.root().join(TRASH_DIR).join(now.strftime("%Y/%m/%d").to_string());
-        fs::create_dir_all(&dir)?;
-        let name = image.path.file_name().unwrap_or_default().to_string_lossy();
-        let to = dir.join(names::prefixed(&format!("{}_", Uuid::new_v4().simple()), &name));
+        let to = self.trash_path(&image.path)?;
         let from = self.root().join(&image.path);
         fs::rename(&from, &to)?;
         let removed = db.transaction().and_then(|tx| {
@@ -242,14 +242,46 @@ impl Library {
         Ok(())
     }
 
+    /// `.trash/` の中の、まだ使われていない置き場所。
+    pub(crate) fn trash_path(&self, image: &Path) -> Result<PathBuf> {
+        let now = jiff::Zoned::now();
+        let dir = self.root().join(TRASH_DIR).join(now.strftime("%Y/%m/%d").to_string());
+        fs::create_dir_all(&dir)?;
+        let name = image.file_name().unwrap_or_default().to_string_lossy();
+        Ok(dir.join(names::prefixed(&format!("{}_", Uuid::new_v4().simple()), &name)))
+    }
+
     /// 移動と改名。`(元のフォルダ, 名前)` を `(先のフォルダ, 新しい名前)` にする。
     pub fn rename(&self, from: Node, name: &str, to: Node, new_name: &str) -> Result<()> {
-        match self.find(from, name)? {
+        let source = loop {
+            match self.find(from, name)? {
+                Node::Upload(id) => {
+                    if self.rename_upload(id, to, new_name)? {
+                        return Ok(());
+                    }
+                }
+                node => break node,
+            }
+        };
+        match source {
             Node::Folder(FolderId::Tag(id)) if to == Node::Tagged => self.rename_folder(id, new_name),
             node @ Node::Image(source, id) => {
                 let Node::Folder(target) = to else {
                     return Err(OpError::Denied);
                 };
+                match self.lookup(to, new_name) {
+                    Some(Node::Image(_, other)) if other != id => return Err(OpError::Exists),
+                    Some(Node::Upload(_)) => return Err(OpError::Exists),
+                    _ => {}
+                }
+                // 書いた名前と確定した名前が違う直後の画像なら、確定した名前で扱う
+                let real = self
+                    .index()
+                    .image(id)
+                    .map(|i| i.name.clone())
+                    .ok_or(OpError::NotFound)?;
+                let new_name = if name == new_name { &*real } else { new_name };
+                let name = &*real;
                 if name == new_name {
                     let mut db = self.db();
                     let change = self.move_change(node, source, target)?;
@@ -326,6 +358,9 @@ impl Library {
 
     /// 見せる更新日時を変える（`touch` など）。
     pub fn set_time(&self, node: Node, time: i64) -> Result<()> {
+        let Some(node) = self.set_upload_time(node, time) else {
+            return Ok(());
+        };
         let mut db = self.db();
         let (_, id, old) = self.image_at(node)?;
         if old.shown_time() == time {
@@ -336,34 +371,5 @@ impl Library {
             ..old.clone()
         };
         self.apply(&mut db, vec![Change { id, old, new }], |_| Ok(()))
-    }
-
-    /// 画像を読むために開く。書き込み待ちなら、先に書き終える。
-    pub fn open_image(self: &Arc<Self>, node: Node) -> Result<ImageFile> {
-        let (_, id, _) = self.image_at(node)?;
-        let _lock = self.queue.lock(id);
-        // ほかで開かれていれば書き換えない。読んでいる途中の中身が入れ替わるため
-        if !self.queue.is_open(id)
-            && let Err(e) = self.write_now(id)
-        {
-            // 読めないよりは、タグが古い画像を見せる方がよい
-            warn!("画像 {id} は、最新のタグを書けないまま開きます: {e}");
-        }
-        let (folder, _, image) = self.image_at(node)?;
-        // 移動した直後のカーネルは、移動前のフォルダの inode で開くことがある。そちらには書き込みを伝えていない
-        if !image.folders().contains(&folder)
-            && let Some(l) = self.listener()
-        {
-            l.rewritten(id, &[folder]);
-        }
-        let file = File::open(self.root().join(&image.path))?;
-        let m = file.metadata()?;
-        self.queue.opened(id);
-        Ok(ImageFile {
-            unchanged: (m.len(), mtime_nanos(&m)?) == (image.size, image.mtime),
-            library: self.clone(),
-            id,
-            file,
-        })
     }
 }

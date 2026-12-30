@@ -49,7 +49,7 @@ case $scenario in
   # 同名があるときに出る確認画面で「上書き(O)」を選ぶ
   over-copy) cp "$out/new.png" "$t/海/a.png"; transfer edit_copy "$t/風景/a.png" "$t/海" 1 over ;;
   over-move) cp "$out/new.png" "$t/海/a.png"; transfer edit_cut "$t/風景/a.png" "$t/海" 1 over ;;
-  over-import) cp "$t/風景/a.png" "$t/海/new.png"; transfer edit_copy "$out/new.png" "$t/海" 1 over ;;
+  over-import) cp "$out/new2.jpg" "$t/海/new.jpg"; transfer edit_copy "$out/new.jpg" "$t/海" 1 over ;;
   import) transfer edit_copy "$out/new.png" "$t/海" 1; transfer edit_copy "$out/new.jpg" "$n" 2 ;;
   importmv) transfer edit_cut "$out/new2.jpg" "$t/海" 1; ls -l "$out" >"$work/out.txt" ;;
   trash) open w --select "$t/風景/a.png"; mark "ゴミ箱へ"; act w movetotrash; shot 1

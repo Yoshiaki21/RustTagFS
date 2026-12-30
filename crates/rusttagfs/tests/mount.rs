@@ -57,24 +57,6 @@ fn 一覧と中身と属性() {
 }
 
 #[test]
-fn 中身の書き換えと新しいファイルは拒否する() {
-    let mut e = Env::new();
-    let a = png(8, 8, 1, 100, &[png_xmp(&xmp(&["海"], true, ""), false)]);
-    e.write("a.png", &a);
-    e.mount();
-    let path = e.mnt("タグあり/海/a.png");
-    let errors = [
-        fs::write(&path, b"x").unwrap_err(),
-        File::create(e.mnt("タグなし/new.png")).unwrap_err(),
-    ];
-    for err in errors {
-        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
-    }
-    e.stop("-TERM");
-    assert_eq!(fs::read(e.src("a.png")).unwrap(), a);
-}
-
-#[test]
 fn 五千枚の一覧に抜けと重なりがない() {
     let mut e = Env::new();
     let data = jpeg(8, 8, 1, 10, &[jpeg_xmp(&xmp(&["海"], true, ""))]);

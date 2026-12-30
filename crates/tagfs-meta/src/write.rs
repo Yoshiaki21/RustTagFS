@@ -24,6 +24,8 @@ pub struct TagUpdate<'a> {
     pub image_date: i64,
     /// 控えの XMP。ファイルから印が消えていたら、ここから引き継ぐ
     pub backup: Option<&'a [u8]>,
+    /// 印が残っていても、消えた項目を控えから引き継ぐ（上書き保存用）
+    pub always_restore: bool,
 }
 
 impl TagUpdate<'_> {
@@ -132,8 +134,55 @@ impl Writer {
     }
 }
 
+/// PNG のテキスト（生成時のプロンプトなど）のうち、`to` にないものを `from` から引き継ぐ。
+/// 引き継いだら真を返す。どちらかが PNG でなければ何もしない。
+pub fn carry_texts(from: &Path, to: &Path) -> Result<bool> {
+    let (mut old, mut new) = (File::open(from)?, File::open(to)?);
+    let mut old_src = Source::new(&mut old)?;
+    let (old_format, old_layout) = layout(&mut old_src)?;
+    let (new_format, new_layout) = layout(&mut Source::new(&mut new)?)?;
+    if (old_format, new_format) != (Format::Png, Format::Png) {
+        return Ok(false);
+    }
+    let mut chunks = Vec::new();
+    for (key, at) in &old_layout.texts {
+        if !describes_shape(key) && !new_layout.texts.iter().any(|(k, _)| k == key) {
+            chunks.extend(old_src.vec(at.start, at.end - at.start)?);
+        }
+    }
+    if chunks.is_empty() {
+        return Ok(false);
+    }
+    // 署名と IHDR の直後に入れる
+    let head = 8 + 25;
+    let len = new.metadata()?.len();
+    let parts = vec![
+        Part::Range { offset: 0, len: head },
+        Part::Bytes(chunks),
+        Part::Range {
+            offset: head,
+            len: len - head,
+        },
+    ];
+    let temp = assemble(to, &new, new_format, parts)?;
+    if read_metadata(&temp)?.info != metadata(new_format, &new_layout).info {
+        return Err(MetaError::Verify);
+    }
+    File::open(&temp)?.sync_all()?;
+    temp.persist(to).map_err(|e| e.error)?;
+    Ok(true)
+}
+
+/// 画像の寸法や見え方、作成日を表すキーワード。変わった後の画像には当てはまらない。
+fn describes_shape(key: &[u8]) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["exif:", "tiff:", "png:", "date:", "raw profile type"]
+        .iter()
+        .any(|p| key.starts_with(p.as_bytes()))
+}
+
 /// XMP だけを差し替えた一時ファイルを作る。
-fn direct(path: &Path, mut file: &File, format: Format, l: &Layout, to: &TagUpdate) -> Result<TempPath> {
+fn direct(path: &Path, file: &File, format: Format, l: &Layout, to: &TagUpdate) -> Result<TempPath> {
     // 圧縮された XMP は、展開した形に置き換える（ExifTool は Brotli のモジュールがないと扱えない）
     if !matches!(l.xmp_kind, XmpKind::None | XmpKind::Plain | XmpKind::Compressed) {
         return Err(MetaError::Unsupported("XMPの入れ方が特殊"));
@@ -142,6 +191,11 @@ fn direct(path: &Path, mut file: &File, format: Format, l: &Layout, to: &TagUpda
         .map_err(|()| MetaError::Unsupported("XMPをそのまま保てない"))?;
     let len = file.metadata()?.len();
     let parts = format.container().replace(l, len, &packet)?;
+    assemble(path, file, format, parts)
+}
+
+/// 部品をつないで、`path` と同じフォルダに一時ファイルを作る。
+fn assemble(path: &Path, mut file: &File, format: Format, parts: Vec<Part>) -> Result<TempPath> {
     let mut out = temp_file(path, format)?;
     for part in parts {
         match part {

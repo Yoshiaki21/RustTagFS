@@ -8,15 +8,17 @@ mod ops;
 mod queue;
 mod scan;
 mod tags;
+mod upload;
 mod view;
 
 pub use db::Db;
 pub use index::{Folder, Image, ImageId, Index, TagId};
 pub use library::{Library, Listener, StartReport};
-pub use ops::{ImageFile, OpError};
+pub use ops::OpError;
 pub use queue::Writers;
 pub use scan::is_target;
 pub use tags::{TagError, TagName};
+pub use upload::OpenFile;
 pub use view::{Attr, Entry, FolderId, Node, TAGGED, UNTAGGED};
 
 /// 元フォルダの直下に置く、本ソフトの作業用フォルダ

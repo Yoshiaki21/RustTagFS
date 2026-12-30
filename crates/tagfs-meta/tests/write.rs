@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tagfs_meta::testimg::{jpeg, jpeg_segment, jpeg_xmp, jxl_box, jxl_container, noise, png, png_chunk, png_xmp, xmp};
-use tagfs_meta::{Metadata, TagUpdate, Writer, XmpKind, body_hash, read_metadata};
+use tagfs_meta::{Metadata, TagUpdate, Writer, XmpKind, body_hash, carry_texts, check, read_metadata};
 
 const DATE: i64 = 1_767_323_045_123_456_789;
 const PROMPT: &str = "<dc:description><rdf:Alt><rdf:li xml:lang='x-default'>1girl, solo,\n&lt;lora:a&gt; 猫</rdf:li></rdf:Alt></dc:description>\
@@ -38,6 +38,7 @@ fn update<'a>(subjects: &'a [String], backup: Option<&'a [u8]>) -> TagUpdate<'a>
         subjects,
         image_date: DATE,
         backup,
+        always_restore: false,
     }
 }
 
@@ -289,6 +290,59 @@ fn 消されたXMPを控えから引き継ぐ() {
     fs::write(&path, png(99, 40, 2, 500, &[png_xmp(&xmp(&[], true, ""), false)])).unwrap();
     writer.write(&path, &update(&one, Some(&backup))).unwrap();
     assert!(!text(&read_metadata(&path).unwrap()).contains("1girl"));
+    // 上書き保存では、印が残っていても消えた項目を引き継ぐ
+    fs::write(&path, png(99, 40, 2, 500, &[png_xmp(&xmp(&[], true, ""), false)])).unwrap();
+    let mut over = update(&one, Some(&backup));
+    over.always_restore = true;
+    writer.write(&path, &over).unwrap();
+    let t = text(&read_metadata(&path).unwrap());
+    assert!(t.contains("1girl") && !t.contains("ImageWidth"));
+}
+
+#[test]
+fn PNGのテキストを引き継ぐ() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old.png"), dir.path().join("new.png"));
+    let texts = [
+        &b"parameters\0old prompt"[..],
+        b"Comment\0old comment",
+        b"exif:PixelXDimension\x00123456",
+    ];
+    fs::write(&old, png(60, 40, 1, 500, &texts.map(|t| png_chunk(b"tEXt", t)))).unwrap();
+    fs::write(
+        &new,
+        png(30, 20, 2, 500, &[png_chunk(b"tEXt", b"Comment\0new comment")]),
+    )
+    .unwrap();
+    let hash = body_hash(&new).unwrap();
+    assert!(carry_texts(&old, &new).unwrap());
+    let seen = seen(&new);
+    assert!(seen.contains("old prompt") && seen.contains("new comment"), "{seen}");
+    assert!(!seen.contains("old comment") && !seen.contains("123456"), "{seen}");
+    assert_eq!(body_hash(&new).unwrap(), hash);
+    check(&new).unwrap();
+    assert!(!carry_texts(&old, &new).unwrap(), "2回目は何もしない");
+    let other = dir.path().join("a.jpg");
+    fs::write(&other, jpeg(64, 64, 1, 5000, &[])).unwrap();
+    assert!(!carry_texts(&old, &other).unwrap());
+}
+
+#[test]
+fn 途中で切れた画像を見分ける() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in samples(dir.path()) {
+        check(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        // JXL の生のコードストリームには長さの情報がなく、切れていても分からない
+        let data = fs::read(&path).unwrap();
+        if data.starts_with(&[0xFF, 0x0A]) {
+            continue;
+        }
+        let cut = dir.path().join("cut");
+        for len in [data.len() - 1, data.len() / 2, 20] {
+            fs::write(&cut, &data[..len]).unwrap();
+            assert!(check(&cut).is_err(), "{} を {len} バイトで切った", path.display());
+        }
+    }
 }
 
 #[test]

@@ -107,6 +107,9 @@ impl Container for Jpeg {
             height,
             body,
             comparable: true,
+            // EOI があるかは、取り込むときだけ `check` で調べる
+            complete: true,
+            texts: Vec::new(),
             xmp: packets,
             xmp_kind,
             xmp_at,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""タグ操作の速度の計測。3MBのPNGの付け替えと、約5千枚のタグフォルダの改名・削除の時間を測る。
+"""タグ操作と取り込みの速度の計測。3MBのPNGの付け替えと取り込み、約5千枚のタグフォルダの改名・削除の時間を測る。
 
 使い方: ops.py <存在しない作業フォルダ> [枚数]
 先に次を実行しておく:
@@ -60,7 +60,10 @@ def stop(p):
 subprocess.run([release / "examples/scan_bench", root, count], check=True, stdout=subprocess.DEVNULL)
 for i in range(MOVES):
     (root / f"src/big_{i:03}.png").write_bytes(png(3_000_000))
-for d in ("mnt", "data"):
+(root / "in").mkdir()
+for i in range(MOVES):
+    (root / f"in/new_{i:03}.png").write_bytes(png(3_000_000))
+for d in ("mnt", "data", "plain"):
     (root / d).mkdir()
 os.sync()
 p = mount()
@@ -78,6 +81,20 @@ try:
             pass
 
     show("付け替え＋ファイルへの書き込み完了", [ms(lambda: move_and_write(n)) for n in names])
+    files = sorted((root / "in").iterdir())
+    subprocess.run(["cat", *files], stdout=subprocess.DEVNULL, check=True)
+
+    def copy(to):
+        subprocess.run(["cp", *files, to], check=True)
+
+    print(f"{MOVES} 枚のコピー（比較用、ふつうのフォルダへ）: {ms(lambda: copy(root / 'plain')):.0f}ms")
+    start = time.perf_counter()
+    print(f"{MOVES} 枚の取り込み（cp が終わるまで）: {ms(lambda: copy(tags / '計測1')):.0f}ms")
+    # 確定すると元フォルダに現れる
+    while not all((root / "src" / f.name).exists() for f in files):
+        os.sched_yield()
+    print(f"  すべて確定するまで: {(time.perf_counter() - start) * 1000:.0f}ms")
+    print(f"{MOVES} 枚の仮想フォルダ内コピー: {ms(lambda: subprocess.run(['cp', *(tags / '計測1' / f.name for f in files), tags / '計測2'], check=True)):.0f}ms")
     big = tags / "人物"
     print(f"{len(os.listdir(big))} 枚のタグの改名の応答: {ms(lambda: os.rename(big, tags / '改名後')):.0f}ms")
     print(f"同じタグの削除の応答（書き込み中）: {ms(lambda: os.rmdir(tags / '改名後')):.0f}ms")

@@ -56,6 +56,7 @@
 | 起動時の突き合わせ、タグの復元の判断 | `crates/tagfs-core/src/library.rs` |
 | メモリの索引（フォルダごとの表） | `crates/tagfs-core/src/index.rs` |
 | 仮想フォルダでの操作（作成・移動・改名・削除・開く） | `crates/tagfs-core/src/ops.rs` |
+| 受け取り（取り込み・コピー・上書き保存）、重複の判定、開いたファイルの読み書き | `crates/tagfs-core/src/upload.rs` |
 | 裏での書き込み（待ち行列、再試行、終了時の書き切り） | `crates/tagfs-core/src/queue.rs` |
 | DBの表と読み書き | `crates/tagfs-core/src/db.rs` |
 | タグ名の規則 / 表示名の番号 / 走査と除外 | `crates/tagfs-core/src/{tags,names,scan}.rs` |
@@ -70,8 +71,8 @@
 | inode 番号の決め方 | `crates/tagfs-fuse/src/ino.rs` |
 | 呼び出しを記録する調査用FUSE | `crates/tagfs-fuse/examples/probe.rs` |
 | コマンド、二重起動の防止、終了の合図 / DBの置き場所 | `crates/rusttagfs/src/{mount,paths}.rs` |
-| 実際にマウントする結合テスト（表示 / 操作 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,common/mod}.rs` |
-| 一覧 / タグ操作の速度の計測 | `tools/bench/{list.sh,ops.py}` |
+| 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,common/mod}.rs` |
+| 一覧 / タグ操作と取り込みの速度の計測 | `tools/bench/{list.sh,ops.py}` |
 | Dolphin での手動確認の手順 | `docs/手動確認.md` |
 | 隔離したKDE環境で Dolphin を自動操作する | `tools/investigate/` |
 | CI | `.github/workflows/ci.yml` |
@@ -93,6 +94,12 @@
 - 別の画像を上書きする移動・改名は `EEXIST`。内容の一致を確認できないデータは捨てない
 - 重複とみなすのは画像本体のハッシュが一致するときだけ。計算できなければ「重複なし」
 
+受け取り（取り込み・コピー・上書き保存）
+- `.rusttagfs/staging/` に受け、閉じるとき（`flush`）か改名で検査して確定する。空のファイルは確定せずに待つ
+- 確定後10秒は、番号が付いた・1枚にまとめた画像も書いた名前で通じる（`cp -p` などが直後に触るため）。その名前への書き込みは別の画像として受ける
+- 上書き保存はタグと、消えた XMP・PNG のテキストを引き継ぐ（寸法などは引き継がない）
+- 強制終了で残った `staging/` の中身は、次の起動で `failed/` へ移す
+
 見え方と操作
 - `タグあり/<タグ>/` と `タグなし/` を平らに見せる。同名は `name (2).jpg` とし、番号は全体で一意にしてDBに保存
 - タグ名は NFC・UTF-16で64文字まで・大文字小文字を区別しない。規則外のタグは見せず、消しもしない
@@ -110,7 +117,7 @@
 タグの保存
 - XMP の `dc:subject` と `rusttagfs:Managed` / `rusttagfs:ImageDate` だけを書き換える。画像本体とほかのメタデータは1バイトも変えない。IPTC は書かない
 - 一時ファイル → fsync → rename。DBにも同じタグとXMPの控えを持ち、編集で消えたら書き戻す
-- ロックは「画像ごと（queue）→ DB → 索引」の順に取る（逆に取ると互いに待ち続ける）
+- ロックは「受け取り（io → importing）→ 画像ごと（queue）→ DB → 索引」の順に取る（逆に取ると互いに待ち続ける）。索引はDBのロックを持って変える
 - 開いている画像は書き換えない（読んでいる途中で中身が入れ替わるため）。閉じられてから書く
 - 自分の書き込みは、サイズと更新時刻が索引と一致するかで見分ける
 
@@ -139,6 +146,8 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 - `inval_entry` は FUSE の応答中に送らない（カーネルがフォルダをロックしているため固まる）。別スレッドから送るので、移動の直後は一瞬だけ古い名前が残る
 - 移動した直後のカーネルは、移動前のフォルダの inode のまま問い合わせてくる
 - XMP のある JPEG から可逆変換した JXL は、タグを変えると元の JPEG に戻せなくなる（`jbrd` が元の XMP の長さを持つため。ExifTool でも同じ。表示される画像は変わらない）
+- 書き込み待ち・受け取り中の画像は、属性をカーネルに覚えさせない（TTL 0）。後から大きさを捨てる通知では、問い合わせと入れ違って古い大きさで読まれる
+- JXL の生のコードストリームには長さがなく、途中で切れていても検査では分からない
 - `Notifier` だけでは開いたままの Dolphin は更新されない
 - `.part` からの改名は、ファイルを開いたまま来る。`flush` は何度も来る。`release` は `cp` の終了を待たせない
 - `xmp_toolkit` は途中で切れたXMLを空のXMPとして受け入れる。`xmp::parse` で先に検査している

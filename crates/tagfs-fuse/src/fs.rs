@@ -1,20 +1,21 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::*;
-use tagfs_core::{Attr, Entry, FolderId, ImageFile, ImageId, Index, Library, Listener, Node, OpError};
+use tagfs_core::{Attr, Entry, FolderId, Library, Listener, Node, OpError, OpenFile};
 use tracing::{debug, error, warn};
 
 use crate::ino::{decode, encode};
 
 /// カーネルが属性と名前を覚えておく時間。
 const TTL: Duration = Duration::from_secs(60);
+/// 書き込み中のファイルと、確定した直後だけ通じる名前を覚えておく時間
+const SHORT: Duration = Duration::from_secs(1);
 const GENERATION: Generation = Generation(0);
 
 /// 開いているものの表。
@@ -55,7 +56,7 @@ impl<T> Handles<T> {
 
 pub(crate) struct TagFs {
     library: Arc<Library>,
-    files: Handles<ImageFile>,
+    files: Handles<OpenFile>,
     /// 開いた時点の一覧。読んでいる途中で中身が変わっても、抜けや重なりが出ないようにする
     folders: Handles<Vec<Entry>>,
     started: SystemTime,
@@ -77,12 +78,18 @@ impl TagFs {
         }
     }
 
-    fn attr(&self, index: &Index, node: Node) -> Option<FileAttr> {
-        let (kind, perm, nlink, size, time) = match index.attr(node)? {
+    fn attr(&self, node: Node) -> Option<(FileAttr, Duration)> {
+        // 属性より先に調べる。後だと、その間に書き終わって古い大きさを覚えさせてしまう
+        let ttl = if self.library.is_volatile(node) {
+            Duration::ZERO
+        } else {
+            TTL
+        };
+        let (kind, perm, nlink, size, time) = match self.library.attr(node)? {
             Attr::Folder { changed } => (FileType::Directory, 0o755, 2, 0, changed.unwrap_or(self.started)),
             Attr::Image { size, mtime } => (FileType::RegularFile, 0o644, 1, size, system_time(mtime)),
         };
-        Some(FileAttr {
+        let attr = FileAttr {
             ino: encode(node)?,
             size,
             blocks: size.div_ceil(512),
@@ -98,7 +105,8 @@ impl TagFs {
             rdev: 0,
             blksize: 4096,
             flags: 0,
-        })
+        };
+        Some((attr, ttl))
     }
 }
 
@@ -157,9 +165,14 @@ impl Kernel {
 }
 
 impl Listener for Kernel {
-    fn rewritten(&self, id: ImageId, folders: &[FolderId]) {
-        for ino in folders.iter().filter_map(|f| encode(Node::Image(*f, id))) {
-            sent(self.notifier.inval_inode(ino, 0, 0));
+    fn rewritten(&self, nodes: &[Node]) {
+        rewritten(&self.notifier, nodes);
+    }
+
+    fn forget_size(&self, nodes: &[Node]) {
+        for ino in nodes.iter().filter_map(|n| encode(*n)) {
+            // 位置を負にすると、属性だけを捨てる
+            sent(self.notifier.inval_inode(ino, -1, 0));
         }
     }
 
@@ -169,6 +182,19 @@ impl Listener for Kernel {
             let _ = names.send((parent, name.to_owned()));
         }
     }
+}
+
+fn rewritten(notifier: &Notifier, nodes: &[Node]) {
+    for ino in nodes.iter().filter_map(|n| encode(*n)) {
+        sent(notifier.inval_inode(ino, 0, 0));
+    }
+}
+
+/// スレッド番号のことがあるので、プロセス番号に直す。分からなければそのまま使う。
+fn process(pid: u32) -> u32 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let line = status.lines().find_map(|l| l.strip_prefix("Tgid:"));
+    line.and_then(|l| l.trim().parse().ok()).unwrap_or(pid)
 }
 
 fn sent(result: io::Result<()>) {
@@ -206,39 +232,49 @@ impl Filesystem for TagFs {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let index = self.library.index();
-        let node = || index.lookup(decode(parent)?, name.to_str()?);
-        match node().and_then(|n| self.attr(&index, n)) {
-            Some(a) => reply.entry(&TTL, &a, GENERATION),
+        let Ok((parent, name)) = target(parent, name) else {
+            return reply.error(Errno::ENOENT);
+        };
+        let Some(node) = self.library.lookup(parent, name) else {
+            return reply.error(Errno::ENOENT);
+        };
+        let lasting = self.library.index().lookup(parent, name) == Some(node);
+        match self.attr(node) {
+            Some((a, ttl)) => reply.entry_with_ttls(&ttl, if lasting { &TTL } else { &SHORT }, &a, GENERATION),
             None => reply.error(Errno::ENOENT),
         }
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match decode(ino).and_then(|n| self.attr(&self.library.index(), n)) {
-            Some(a) => reply.attr(&TTL, &a),
+        match decode(ino).and_then(|n| self.attr(n)) {
+            Some((a, ttl)) => reply.attr(&ttl, &a),
             None => reply.error(Errno::ENOENT),
         }
     }
 
     fn setattr(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         changes: SetAttr,
-        _fh: Option<FileHandle>,
+        fh: Option<FileHandle>,
         _kill: bool,
         reply: ReplyAttr,
     ) {
         let Some(node) = decode(ino) else {
             return reply.error(Errno::ENOENT);
         };
-        if changes.size.is_some() {
-            return reply.error(Errno::EPERM);
+        if let Some(size) = changes.size {
+            let file = fh.and_then(|f| self.files.get(f));
+            let result = file.map_or_else(|| self.library.set_len(node, size), |f| f.set_len(size));
+            return match result.map_err(|e| errno("大きさの変更", e)) {
+                Ok(()) => self.getattr(req, ino, None, reply),
+                Err(e) => reply.error(e),
+            };
         }
         // 権限や所有者は持っていない。断ると cp や Dolphin がエラーを出すので、受け付けて何もしない
         let result = match changes.mtime {
-            Some(t) if matches!(node, Node::Image(..)) => self.library.set_time(
+            Some(t) if matches!(node, Node::Image(..) | Node::Upload(_)) => self.library.set_time(
                 node,
                 nanos(match t {
                     TimeOrNow::SpecificTime(t) => t,
@@ -248,7 +284,7 @@ impl Filesystem for TagFs {
             _ => Ok(()),
         };
         match result.map_err(|e| errno("日時の変更", e)) {
-            Ok(()) => self.getattr(_req, ino, None, reply),
+            Ok(()) => self.getattr(req, ino, None, reply),
             Err(e) => reply.error(e),
         }
     }
@@ -269,10 +305,10 @@ impl Filesystem for TagFs {
                 .library
                 .create_folder(p, n)
                 .map_err(|e| errno("フォルダの作成", e))?;
-            self.attr(&self.library.index(), node).ok_or(Errno::ENOENT)
+            self.attr(node).ok_or(Errno::ENOENT)
         });
         match result {
-            Ok(a) => reply.entry(&TTL, &a, GENERATION),
+            Ok((a, ttl)) => reply.entry(&ttl, &a, GENERATION),
             Err(e) => reply.error(e),
         }
     }
@@ -314,12 +350,11 @@ impl Filesystem for TagFs {
         done(reply, result);
     }
 
-    // 外からの取り込みはフェーズ4で作る
     fn create(
         &self,
-        _req: &Request,
-        _parent: INodeNo,
-        _name: &OsStr,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
         _mode: Mode,
         _umask: Mode,
         _flags: OpenFlags,
@@ -328,22 +363,30 @@ impl Filesystem for TagFs {
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
-        reply.error(Errno::EPERM);
+        let result = target(parent, name).and_then(|(p, n)| {
+            let created = self.library.create_file(p, n, process(req.pid()));
+            let (node, file) = created.map_err(|e| errno("ファイルの作成", e))?;
+            Ok((self.attr(node).ok_or(Errno::ENOENT)?, file))
+        });
+        match result {
+            Ok(((a, ttl), file)) => {
+                reply.created_with_ttls(&ttl, &SHORT, &a, GENERATION, self.files.add(file), FopenFlags::empty())
+            }
+            Err(e) => reply.error(e),
+        }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
-        if flags.acc_mode() != OpenAccMode::O_RDONLY {
-            // 中身の書き換えはフェーズ4で作る
-            return reply.error(Errno::EPERM);
-        }
-        match decode(ino)
-            .ok_or(Errno::ENOENT)
-            .and_then(|n| self.library.open_image(n).map_err(|e| errno("画像を開く処理", e)))
-        {
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
+        let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
+        let result = decode(ino).ok_or(Errno::ENOENT).and_then(|n| {
+            let file = self.library.open_file(n, write, process(req.pid()));
+            file.map_err(|e| errno("画像を開く処理", e))
+        });
+        match result {
             Ok(file) => {
                 debug!("open {ino:?}");
                 // 中身が変わっていなければ、前に読んだ内容をカーネルに使い回してもらう
-                let flags = if file.unchanged {
+                let flags = if file.unchanged() {
                     FopenFlags::FOPEN_KEEP_CACHE
                 } else {
                     FopenFlags::empty()
@@ -352,6 +395,55 @@ impl Filesystem for TagFs {
             }
             Err(e) => reply.error(e),
         }
+    }
+
+    fn write(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        let Some(file) = self.files.get(fh) else {
+            return reply.error(Errno::EBADF);
+        };
+        match file.write_at(data, offset) {
+            Ok(()) => reply.written(data.len() as u32),
+            Err(e) => reply.error(errno("書き込み", e)),
+        }
+    }
+
+    fn copy_file_range(
+        &self,
+        _req: &Request,
+        _ino_in: INodeNo,
+        fh_in: FileHandle,
+        offset_in: u64,
+        _ino_out: INodeNo,
+        fh_out: FileHandle,
+        offset_out: u64,
+        len: u64,
+        _flags: CopyFileRangeFlags,
+        reply: ReplyCopyFileRange,
+    ) {
+        let (Some(from), Some(to)) = (self.files.get(fh_in), self.files.get(fh_out)) else {
+            return reply.error(Errno::EBADF);
+        };
+        // 応答の大きさは32ビットのことがある
+        match to.copy_from(&from, offset_in, offset_out, len.min(1 << 30)) {
+            Ok(n) => reply.copied(n),
+            Err(e) => reply.error(errno("コピー", e)),
+        }
+    }
+
+    fn fsync(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
+        let result = self.files.get(fh).map_or(Ok(()), |f| f.sync());
+        done(reply, result.map_err(|e| errno("書き込み", e)));
     }
 
     fn read(
@@ -371,7 +463,7 @@ impl Filesystem for TagFs {
         let mut buf = vec![0; size as usize];
         let mut done = 0;
         while done < buf.len() {
-            match file.file.read_at(&mut buf[done..], offset + done as u64) {
+            match file.read_at(&mut buf[done..], offset + done as u64) {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -384,8 +476,9 @@ impl Filesystem for TagFs {
         reply.data(&buf[..done]);
     }
 
-    fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lock: LockOwner, reply: ReplyEmpty) {
-        reply.ok();
+    fn flush(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, _lock: LockOwner, reply: ReplyEmpty) {
+        let result = self.files.get(fh).map_or(Ok(()), |f| f.flush());
+        done(reply, result.map_err(|e| errno("受け取った画像の検査", e)));
     }
 
     fn release(
@@ -403,7 +496,7 @@ impl Filesystem for TagFs {
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        let list = decode(ino).and_then(|n| self.library.index().list(n));
+        let list = decode(ino).and_then(|n| self.library.list(n));
         match list {
             Some(l) => reply.opened(self.folders.add(l), FopenFlags::empty()),
             None => reply.error(Errno::ENOENT),
@@ -416,7 +509,7 @@ impl Filesystem for TagFs {
         };
         for (at, name, node) in entries(&list, node, offset) {
             let Some(ino) = encode(node) else { continue };
-            let kind = if matches!(node, Node::Image(..)) {
+            let kind = if matches!(node, Node::Image(..) | Node::Upload(_)) {
                 FileType::RegularFile
             } else {
                 FileType::Directory
@@ -432,12 +525,12 @@ impl Filesystem for TagFs {
         let (Some(list), Some(node)) = (self.folders.get(fh), decode(ino)) else {
             return reply.error(Errno::EBADF);
         };
-        let index = self.library.index();
         // `.` と `..` も返す。ないと、Dolphin が空のフォルダに貼り付けられなくなる
         for (at, name, node) in entries(&list, node, offset) {
             // 一覧を作った後になくなった画像は飛ばす
-            let Some(attr) = self.attr(&index, node) else { continue };
-            if reply.add(at, name, &TTL, &attr, GENERATION) {
+            let Some((attr, ttl)) = self.attr(node) else { continue };
+            let entry_ttl = if matches!(node, Node::Upload(_)) { &SHORT } else { &TTL };
+            if reply.add_with_ttls(at, name, &ttl, entry_ttl, &attr, GENERATION) {
                 break;
             }
         }

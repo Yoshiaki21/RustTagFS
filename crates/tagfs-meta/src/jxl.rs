@@ -14,6 +14,7 @@ impl Container for Jxl {
         let mut xmp_at = None;
         // XMP がなければ、最初のコードストリームの前に入れる
         let mut first_code = 0;
+        let mut complete = true;
         if src.array::<2>(0)? == [0xFF, 0x0A] {
             body.push((0, src.len()));
         } else {
@@ -43,6 +44,7 @@ impl Container for Jxl {
                             return Err(MetaError::Broken("JXLのjxlpの順番が不正です"));
                         }
                         next_part += 1;
+                        complete = src.u32(data)? & 0x8000_0000 != 0;
                         body.push((data + 4, len - 4));
                     }
                     b"xml " => {
@@ -77,6 +79,8 @@ impl Container for Jxl {
             height,
             body,
             comparable: true,
+            complete,
+            texts: Vec::new(),
             xmp,
             xmp_kind,
             xmp_at: xmp_at.unwrap_or(first_code..first_code),

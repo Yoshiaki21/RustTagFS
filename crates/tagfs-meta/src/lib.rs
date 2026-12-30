@@ -10,7 +10,7 @@ mod source;
 mod write;
 mod xmp;
 
-pub use write::{TEMP_PREFIX, TagUpdate, Writer, Written};
+pub use write::{TEMP_PREFIX, TagUpdate, Writer, Written, carry_texts};
 pub use xmp::NAMESPACE;
 
 #[cfg(any(test, feature = "testimg"))]
@@ -141,6 +141,10 @@ struct Layout {
     body: Vec<Part>,
     /// 本体の比較だけでは同じ画像と言えない場合は偽（アニメーションPNGなど）
     comparable: bool,
+    /// 本体の終わりまでそろっているか
+    complete: bool,
+    /// PNG のテキスト（XMP を除く）のキーワードと範囲
+    texts: Vec<(Vec<u8>, std::ops::Range<u64>)>,
     /// XMP の本文。JPEG の拡張 XMP があれば2つ目に入る
     xmp: Vec<Vec<u8>>,
     xmp_kind: XmpKind,
@@ -206,6 +210,37 @@ pub fn read_metadata(path: &Path) -> Result<Metadata> {
     let mut file = File::open(path)?;
     let (format, l) = layout(&mut Source::new(&mut file)?)?;
     Ok(metadata(format, &l))
+}
+
+/// 途中で切れていないかも調べて読む。外から受け取った画像の検査用。
+pub fn check(path: &Path) -> Result<Metadata> {
+    let mut file = File::open(path)?;
+    let mut src = Source::new(&mut file)?;
+    let (format, l) = layout(&mut src)?;
+    if !l.complete {
+        return Err(MetaError::Broken("画像の本体が途中で切れています"));
+    }
+    if let (Format::Jpeg, Some(Part::Range { offset, len })) = (format, l.body.last())
+        && !has_eoi(&mut src, *offset, *len)?
+    {
+        return Err(MetaError::Broken("JPEGの終わり（EOI）がありません"));
+    }
+    Ok(metadata(format, &l))
+}
+
+/// SOS 以降に EOI があるか。後ろに余分なデータがあってもよいので、終わりから順に探す。
+fn has_eoi(src: &mut Source<'_>, start: u64, len: u64) -> Result<bool> {
+    const STEP: u64 = 64 * 1024;
+    let mut end = start + len;
+    while end > start {
+        let from = end.saturating_sub(STEP).max(start);
+        if src.vec(from, end - from)?.windows(2).any(|w| w == [0xFF, 0xD9]) {
+            return Ok(true);
+        }
+        // 境目をまたぐ場合のため、1バイト重ねる
+        end = if from == start { start } else { from + 1 };
+    }
+    Ok(false)
 }
 
 fn metadata(format: Format, l: &Layout) -> Metadata {

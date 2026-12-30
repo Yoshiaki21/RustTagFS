@@ -20,6 +20,7 @@ impl Container for Png {
         let mut xmp_kind = XmpKind::None;
         // XMP がなければ IHDR の直後に入れる
         let mut xmp_at = 0..0;
+        let mut texts = Vec::new();
         loop {
             let header: [u8; 8] = src.array(at)?;
             let len = u64::from(u32::from_be_bytes([header[0], header[1], header[2], header[3]]));
@@ -31,6 +32,14 @@ impl Container for Png {
             }
             if size.is_none() && kind != b"IHDR" {
                 return Err(MetaError::Broken("PNGの先頭がIHDRではありません"));
+            }
+            if matches!(kind, b"tEXt" | b"zTXt" | b"iTXt") {
+                // キーワードは79バイトまでで、NUL で終わる
+                let head = src.vec(body, len.min(80))?;
+                let key = head.split(|b| *b == 0).next().unwrap_or_default();
+                if key != &XMP_KEYWORD[..XMP_KEYWORD.len() - 1] {
+                    texts.push((key.to_vec(), at..next));
+                }
             }
             match kind {
                 b"IHDR" => {
@@ -82,6 +91,8 @@ impl Container for Png {
             height,
             body: head,
             comparable: !animated,
+            complete: true,
+            texts,
             xmp,
             xmp_kind,
             xmp_at,

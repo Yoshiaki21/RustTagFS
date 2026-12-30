@@ -7,11 +7,10 @@ mod common;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
-use common::{Env, names};
+use common::{Env, errno, names, trash, until};
 use tagfs_meta::testimg::{jpeg, jpeg_xmp, jxl_codestream, png, png_chunk, png_xmp, xmp};
 use tagfs_meta::{body_hash, read_metadata};
 
@@ -28,32 +27,6 @@ fn tags(e: &Env, name: &str) -> Vec<String> {
     let m = read_metadata(&e.src(name)).unwrap();
     assert!(m.managed, "{name} に印がない");
     m.subjects
-}
-
-fn errno(r: std::io::Result<()>) -> i32 {
-    r.unwrap_err().raw_os_error().unwrap()
-}
-
-/// 条件が成り立つまで待つ。名前の変更は、応答した後に別のスレッドからカーネルへ伝わるため。
-fn until(what: &str, ok: impl Fn() -> bool) {
-    let limit = Instant::now() + Duration::from_secs(10);
-    while !ok() {
-        assert!(Instant::now() < limit, "{what}");
-        std::thread::yield_now();
-    }
-}
-
-/// `.trash/` の中のファイル。
-fn trash(e: &Env) -> Vec<PathBuf> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        for f in fs::read_dir(dir).into_iter().flatten() {
-            let p = f.unwrap().path();
-            if p.is_dir() { walk(&p, out) } else { out.push(p) }
-        }
-    }
-    let mut out = Vec::new();
-    walk(&e.src(".trash"), &mut out);
-    out
 }
 
 #[test]
@@ -402,7 +375,9 @@ fn 同時に操作しながら読む() {
                     // 書き込みで大きさが変わっても、途中で切れたり混ざったりしない
                     assert_eq!(body_hash(to).unwrap(), hash, "{i} の {n} 回目");
                     let tag = to.parent().unwrap().file_name().unwrap().to_str().unwrap();
-                    assert_eq!(read_metadata(to).unwrap().subjects, [tag]);
+                    let subjects = read_metadata(to).unwrap().subjects;
+                    // ほかで開かれている間は書き換えないので、そのときは前のタグのまま読める
+                    assert!(i < 3 || subjects == [tag], "{i} の {n} 回目: {subjects:?}");
                     assert_eq!(fs::read(to).unwrap().len() as u64, fs::metadata(to).unwrap().len());
                 }
             });
@@ -412,7 +387,7 @@ fn 同時に操作しながら読む() {
             let e = &*e;
             s.spawn(move || {
                 for n in 0..200 {
-                    let path = e.mnt(&format!("タグあり/A/{}.png", n % count));
+                    let path = e.mnt(&format!("タグあり/A/{}.png", n % 3));
                     if let Ok(data) = fs::read(path) {
                         assert_eq!(&data[data.len() - 8..data.len() - 4], b"IEND");
                     }

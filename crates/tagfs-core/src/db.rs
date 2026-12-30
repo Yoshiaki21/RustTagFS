@@ -197,6 +197,33 @@ impl Db {
         result
     }
 
+    /// 画像情報の4つが一致する画像と、計算済みのハッシュ。
+    pub(crate) fn candidates(&self, i: &ImageInfo) -> Result<Vec<(ImageId, Option<Vec<u8>>)>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT id, body_hash FROM images
+             WHERE format = ?1 AND width = ?2 AND height = ?3 AND body_len = ?4 ORDER BY id",
+        )?;
+        let rows = q.query_map(params![i.format.as_str(), i.width, i.height, i.body_len], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn set_hash(&self, id: ImageId, hash: &[u8; 32]) -> Result<()> {
+        self.conn
+            .prepare_cached("UPDATE images SET body_hash = ?2 WHERE id = ?1")?
+            .execute(params![id, hash])?;
+        Ok(())
+    }
+
+    /// この表示名が使われているか。今回見せていない画像も数える。
+    pub(crate) fn has_name(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM images WHERE name = ?1")?
+            .exists([name])?)
+    }
+
     /// 画像情報。読めなかった画像では `None`。
     pub fn info(&self, id: ImageId) -> Result<Option<ImageInfo>> {
         let sql = "SELECT format, width, height, body_len FROM images WHERE id = ?1 AND format IS NOT NULL";

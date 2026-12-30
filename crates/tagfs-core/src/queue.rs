@@ -15,7 +15,7 @@ use crate::db::FileState;
 use crate::index::ImageId;
 use crate::ops::OpError;
 use crate::scan::mtime_nanos;
-use crate::{FolderId, Library};
+use crate::{Library, Node};
 
 #[derive(Default)]
 struct State {
@@ -32,6 +32,8 @@ struct State {
     /// 失敗した画像の再試行の予定
     retry: BTreeSet<(Instant, ImageId)>,
     failures: HashMap<ImageId, u32>,
+    /// 書き終えたときに、カーネルへ知らせるもの。今のフォルダのほかに、移動前のフォルダの inode も使われうる
+    notify: HashMap<ImageId, HashSet<Node>>,
     next: u64,
     /// 残りを書いたら終わる
     finishing: bool,
@@ -111,6 +113,7 @@ impl Queue {
         let mut s = self.state();
         s.waiting.remove(&id);
         s.failures.remove(&id);
+        s.notify.remove(&id);
     }
 
     /// 画像を占有する。ほかが使い終わるまで待つ。
@@ -140,6 +143,16 @@ impl Queue {
         }
         drop(s);
         self.changed.notify_all();
+    }
+
+    /// 書き終えたときに知らせるものを加える。
+    pub fn notify(&self, id: ImageId, nodes: Vec<Node>) {
+        self.state().notify.entry(id).or_default().extend(nodes);
+    }
+
+    /// 書き込み待ちか。
+    pub fn is_waiting(&self, id: ImageId) -> bool {
+        self.number(id).is_some()
     }
 
     fn number(&self, id: ImageId) -> Option<u64> {
@@ -313,29 +326,39 @@ impl Library {
             subjects: &subjects,
             image_date: image.shown_time(),
             backup: backup.as_deref(),
+            always_restore: false,
         };
         let w = self.writer.write(&path, &to)?;
         let (size, mtime) = (w.file.len(), mtime_nanos(&w.file)?);
-        self.index_mut().rewritten(id, size, mtime);
-        if w.changed || external {
-            // 占有している間に伝え終える。これを待たずに開かせると、古い大きさのまま読まれる
-            let folders: Vec<FolderId> = image.folders();
-            if let Some(l) = self.listener() {
-                l.rewritten(id, &folders);
+        {
+            // 索引は、DBのロックを取ってから変える。取らないと、同時に来た操作が古い大きさで上書きしてしまう
+            let mut db = self.db();
+            self.index_mut().rewritten(id, size, mtime);
+            let done = self.queue.number(id) == Some(number);
+            let state = FileState {
+                size,
+                mtime,
+                info: w.metadata.info,
+                xmp: w.metadata.xmp.as_deref(),
+                body_changed: external,
+            };
+            db.written(id, &state, done)?;
+            // 占有している間に伝え終える。これを待たずに開かせると、古い大きさのまま読まれる。
+            // 開かれていない画像だけを書くので、カーネルが読み込みの応答を待って止まることはない
+            drop(db);
+            let mut nodes = self.queue.state().notify.get(&id).cloned().unwrap_or_default();
+            if w.changed || external {
+                nodes.extend(image.nodes(id));
             }
-        }
-        let mut db = self.db();
-        let done = self.queue.number(id) == Some(number);
-        let state = FileState {
-            size,
-            mtime,
-            info: w.metadata.info,
-            xmp: w.metadata.xmp.as_deref(),
-            body_changed: external,
-        };
-        db.written(id, &state, done)?;
-        if done {
-            self.queue.state().waiting.remove(&id);
+            if let Some(l) = self.listener() {
+                l.rewritten(&nodes.into_iter().collect::<Vec<_>>());
+            }
+            // 待ちでなくなると、カーネルが大きさを覚えるようになる。必ず知らせた後に外す
+            let mut s = self.queue.state();
+            if done && s.waiting.get(&id) == Some(&number) {
+                s.waiting.remove(&id);
+                s.notify.remove(&id);
+            }
         }
         debug!("タグを書きました: {} {subjects:?}", image.path.display());
         Ok(w.changed)
