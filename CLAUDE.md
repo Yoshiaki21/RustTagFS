@@ -65,6 +65,7 @@
 | XMP の項目の読み取りと書き換え、控えからの引き継ぎ | `crates/tagfs-meta/src/xmp.rs` |
 | ファイルの差し替え（直接書き込みと ExifTool の選択） / 常駐 ExifTool | `crates/tagfs-meta/src/{write,exiftool}.rs` |
 | テスト画像の生成（feature `testimg`） | `crates/tagfs-meta/src/testimg.rs` |
+| 元フォルダのファイルを差し替えるテスト（移行・タグ・上書き。両方の OS で動く） | `crates/tagfs-core/tests/files.rs` |
 | 起動時間の計測 | `crates/tagfs-core/examples/scan_bench.rs` |
 | 移行（計画・実行・検証） / 画面・対応表・CSV | `crates/tagfs-core/src/migrate.rs`、`crates/rusttagfs/src/migrate.rs` |
 | 似た画像の判定（pHash・画素の比較） / 展開 / 境目を測る道具 | `crates/tagfs-similar/src/{lib,decode}.rs`、`crates/tagfs-similar/examples/measure.rs` |
@@ -183,7 +184,7 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 - `xmp_toolkit` は途中で切れたXMLを空のXMPとして受け入れる。`xmp::parse` で先に検査している
 - 画像とタグの番号は inode に使うので使い回さない（DBは `AUTOINCREMENT`）
 - 元フォルダの画像が0枚になったら、ドライブ未接続とみなして起動しない（DBの記録を守るため）。読めない場所があるときも記録を消さない
-- 今の共通部分は、Windows ではタグを書けない（元の画像を開いたまま `persist` で置き換えるため）。直し方は `docs/指示書-windows.md`
+- Windows で画像を差し替えるときは `tagfs_meta::replace` を使う。`tempfile` の `persist` は、誰かが開いているだけで失敗する。読み取り専用の画像は `fs::rename` でも差し替えられない
 - Windows では、日時の変更と fsync に書き込み用のハンドルがいる。読み取り専用で開くと拒否される
 - `.ps1` は BOM 付き UTF-8 で保存する（Windows PowerShell 5.1 が日本語を読み違えるため）。変数名は大文字小文字を区別しない
 - 現行版の不具合（指示書13章）を引き継がない

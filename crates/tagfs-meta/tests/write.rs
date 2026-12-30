@@ -1,12 +1,12 @@
-//! タグの書き込みのテスト。ExifTool・cjxl・ImageMagick が必要。
-#![cfg(target_os = "linux")]
+//! タグの書き込みのテスト。ExifTool が必要。Linux では cjxl・djxl・ImageMagick も使う。
 #![allow(non_snake_case)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(windows)]
+use tagfs_meta::testimg::jxl_codestream;
 use tagfs_meta::testimg::{jpeg, jpeg_segment, jpeg_xmp, jxl_box, jxl_container, noise, png, png_chunk, png_xmp, xmp};
 use tagfs_meta::{Metadata, TagUpdate, Writer, XmpKind, body_hash, carry_texts, check, read_metadata};
 
@@ -70,6 +70,31 @@ fn seen(path: &Path) -> String {
     lines.join("\n")
 }
 
+#[cfg(target_os = "linux")]
+fn plain_jpeg(dir: &Path) {
+    run("convert", &["plain.png", "-quality", "90", "plain.jpg"], dir);
+}
+
+#[cfg(target_os = "linux")]
+fn jxl_files(dir: &Path) {
+    run("cjxl", &["plain.png", "raw.jxl", "-d", "1", "--container=0"], dir);
+    run("cjxl", &["exif.jpg", "jbrd.jxl", "--lossless_jpeg=1"], dir);
+}
+
+// Windows では変換ソフトを使わず、同じ構造の画像を組み立てる
+#[cfg(windows)]
+fn plain_jpeg(dir: &Path) {
+    fs::write(dir.join("plain.jpg"), jpeg(60, 40, 1, 5000, &[])).unwrap();
+}
+
+#[cfg(windows)]
+fn jxl_files(dir: &Path) {
+    let code = jxl_codestream(1, 5000);
+    fs::write(dir.join("raw.jxl"), &code).unwrap();
+    let boxes = [jxl_box(b"jbrd", &noise(5, 300)), jxl_box(b"jxlc", &code)];
+    fs::write(dir.join("jbrd.jxl"), jxl_container(&boxes)).unwrap();
+}
+
 /// いろいろな作りの画像。
 fn samples(dir: &Path) -> Vec<PathBuf> {
     let packet = xmp(&["古い", "a:b"], false, PROMPT);
@@ -80,7 +105,7 @@ fn samples(dir: &Path) -> Vec<PathBuf> {
         png(60, 40, 1, 500, &[text, png_xmp(&packet, false)]),
     )
     .unwrap();
-    run("convert", &["plain.png", "-quality", "90", "plain.jpg"], dir);
+    plain_jpeg(dir);
     fs::copy(dir.join("plain.jpg"), dir.join("exif.jpg")).unwrap();
     run(
         "exiftool",
@@ -94,8 +119,7 @@ fn samples(dir: &Path) -> Vec<PathBuf> {
         dir,
     );
     fs::write(dir.join("xmp.jpg"), jpeg(640, 480, 1, 5000, &[jpeg_xmp(&packet)])).unwrap();
-    run("cjxl", &["plain.png", "raw.jxl", "-d", "1", "--container=0"], dir);
-    run("cjxl", &["exif.jpg", "jbrd.jxl", "--lossless_jpeg=1"], dir);
+    jxl_files(dir);
     // ComfyUI が書く形: jxlp の間に XMP がある
     let code = fs::read(dir.join("raw.jxl")).unwrap();
     let part = |n: u32, d: &[u8]| jxl_box(b"jxlp", &[&n.to_be_bytes()[..], d].concat());
@@ -133,6 +157,10 @@ fn 直接書いた結果はExifToolと同じになる() {
     let subjects = tags(&["風景", "海 & <空>", "🌊", "a:b", "改行\nあり", "#1"]);
     for direct in samples(a.path()) {
         let name = direct.file_name().unwrap().to_str().unwrap();
+        // 組み立てた画像の jbrd は中身が本物ではなく、ExifTool が受け付けない
+        if cfg!(windows) && name == "jbrd.jxl" {
+            continue;
+        }
         let tool = b.path().join(name);
         fs::copy(&direct, &tool).unwrap();
         let hash = body_hash(&direct).unwrap().unwrap();
@@ -176,6 +204,8 @@ fn タグの追加と削除を繰り返してもほかは変わらない() {
     }
 }
 
+// XMP を圧縮する cjxl と、JPEG に戻す djxl がいる
+#[cfg(target_os = "linux")]
 #[test]
 fn 圧縮されたXMPは展開して書く() {
     let dir = tempfile::tempdir().unwrap();
@@ -353,6 +383,92 @@ fn 書けないときは元の画像を変えない() {
     let one = tags(&["海"]);
     let good = jpeg(64, 64, 1, 5000, &[jpeg_segment(0xE0, &noise(3, 14))]);
     fs::write(&path, &good).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, b"\xFF\xD8\xFFbroken").unwrap();
+    assert!(writer.write(&path, &update(&one, None)).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"\xFF\xD8\xFFbroken");
+}
+
+#[test]
+fn 読み取り専用の画像にも書いて属性を保つ() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Writer::new("exiftool");
+    let one = tags(&["海"]);
+    for (name, tool) in [("a.jpg", false), ("b.jpg", true)] {
+        let path = dir.path().join(name);
+        fs::write(&path, jpeg(64, 64, 1, 5000, &[])).unwrap();
+        let hash = body_hash(&path).unwrap();
+        let mut p = fs::metadata(&path).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(&path, p).unwrap();
+        let result = match tool {
+            true => writer.write_with_exiftool(&path, &update(&one, None)),
+            false => writer.write(&path, &update(&one, None)),
+        };
+        result.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(read_metadata(&path).unwrap().subjects, one, "{name}");
+        assert_eq!(body_hash(&path).unwrap(), hash, "{name}");
+        assert!(fs::metadata(&path).unwrap().permissions().readonly(), "{name}");
+    }
+    assert_eq!(leftovers(dir.path()), 0);
+}
+
+#[test]
+fn ほかのソフトが開いている画像にも書ける() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.png");
+    fs::write(&path, png(60, 40, 1, 500, &[])).unwrap();
+    let before = fs::read(&path).unwrap();
+    let one = tags(&["海"]);
+    let mut open = fs::File::open(&path).unwrap();
+    Writer::new("/存在しない/exiftool")
+        .write(&path, &update(&one, None))
+        .unwrap();
+    assert_eq!(read_metadata(&path).unwrap().subjects, one);
+    // 開いていた側には、前の内容がそのまま見える
+    let mut seen = Vec::new();
+    std::io::Read::read_to_end(&mut open, &mut seen).unwrap();
+    assert!(seen == before);
+}
+
+/// 削除を共有せずに開かれている間は書けないが、元の画像も属性も変わらず、閉じられれば書ける。
+#[cfg(windows)]
+#[test]
+fn 占有されている画像は変えずに失敗する() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ: u32 = 1;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.png");
+    fs::write(&path, png(60, 40, 1, 500, &[])).unwrap();
+    let mut p = fs::metadata(&path).unwrap().permissions();
+    p.set_readonly(true);
+    fs::set_permissions(&path, p).unwrap();
+    let before = fs::read(&path).unwrap();
+    let one = tags(&["海"]);
+    let writer = Writer::new("/存在しない/exiftool");
+    let open = fs::File::options()
+        .read(true)
+        .share_mode(SHARE_READ)
+        .open(&path)
+        .unwrap();
+    assert!(writer.write(&path, &update(&one, None)).is_err());
+    assert!(fs::read(&path).unwrap() == before);
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    assert_eq!(leftovers(dir.path()), 0);
+    drop(open);
+    writer.write(&path, &update(&one, None)).unwrap();
+    assert_eq!(read_metadata(&path).unwrap().subjects, one);
+}
+
+#[cfg(unix)]
+#[test]
+fn 書けないフォルダでは元の画像を変えない() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.jpg");
+    let writer = Writer::new("/存在しない/exiftool");
+    let one = tags(&["海"]);
+    fs::write(&path, jpeg(64, 64, 1, 5000, &[])).unwrap();
     // 読み取り専用の画像には、権限を保ったまま書ける
     fs::set_permissions(&path, fs::Permissions::from_mode(0o440)).unwrap();
     writer.write(&path, &update(&one, None)).unwrap();
@@ -364,8 +480,4 @@ fn 書けないときは元の画像を変えない() {
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(result.is_err());
     assert_eq!(fs::read(&path).unwrap(), before);
-    fs::remove_file(&path).unwrap();
-    fs::write(&path, b"\xFF\xD8\xFFbroken").unwrap();
-    assert!(writer.write(&path, &update(&one, None)).is_err());
-    assert_eq!(fs::read(&path).unwrap(), b"\xFF\xD8\xFFbroken");
 }

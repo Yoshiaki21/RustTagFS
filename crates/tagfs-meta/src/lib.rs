@@ -10,7 +10,9 @@ mod source;
 mod write;
 mod xmp;
 
-pub use write::{TEMP_PREFIX, TagUpdate, Writer, Written, carry_texts};
+#[cfg(windows)]
+pub use write::set_readonly;
+pub use write::{TEMP_PREFIX, TagUpdate, Writer, Written, carry_texts, replace};
 pub use xmp::NAMESPACE;
 
 #[cfg(any(test, feature = "testimg"))]

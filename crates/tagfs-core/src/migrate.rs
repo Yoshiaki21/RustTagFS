@@ -5,11 +5,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
+#[cfg(windows)]
+use tagfs_meta::set_readonly;
 use tagfs_meta::{
     ImageInfo, MetaError, TEMP_PREFIX, TagUpdate, Writer, body_hash, check, metadata_amount, outside_xmp_hash,
     read_metadata,
@@ -574,8 +576,10 @@ pub fn begin(plan: &Plan, to: &Path) -> Result<bool, MigrateError> {
         }
     }
     fs::create_dir_all(&work)?;
-    fs::write(&temp, mark)?;
-    File::open(&temp)?.sync_all()?;
+    let mut file = File::create(&temp)?;
+    file.write_all(mark.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     fs::rename(&temp, work.join(RUNNING))?;
     Ok(false)
 }
@@ -662,9 +666,25 @@ fn copy_as_is(source: &Path, target: &Path, temp: &Path) -> io::Result<()> {
 fn finish(path: &Path, mtime: i64) -> io::Result<()> {
     let d = Duration::from_nanos(mtime.unsigned_abs());
     let time: SystemTime = if mtime >= 0 { UNIX_EPOCH + d } else { UNIX_EPOCH - d };
+    #[cfg(not(windows))]
     let file = File::open(path)?;
+    // Windows では書き込み用に開く必要があり、読み取り専用のままでは開けない
+    #[cfg(windows)]
+    let readonly = fs::metadata(path)?.permissions().readonly();
+    #[cfg(windows)]
+    let file = {
+        if readonly {
+            set_readonly(path, false)?;
+        }
+        File::options().write(true).open(path)?
+    };
     file.set_modified(time)?;
-    file.sync_all()
+    file.sync_all()?;
+    #[cfg(windows)]
+    if readonly {
+        set_readonly(path, true)?;
+    }
+    Ok(())
 }
 
 /// 現在のフォルダの全画像を、ディスクから読み直して確かめる。

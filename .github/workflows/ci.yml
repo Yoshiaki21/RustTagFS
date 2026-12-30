@@ -20,4 +20,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: choco install exiftool -y --no-progress
       - run: cargo test -p tagfs-core -p tagfs-meta -p tagfs-similar --all-features --locked

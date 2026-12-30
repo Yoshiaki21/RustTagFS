@@ -1,6 +1,6 @@
 //! タグの書き込み。
 
-use std::fs::{self, File};
+use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -104,9 +104,10 @@ impl Writer {
         if (now.len(), now.modified()?) != (before.len(), before.modified()?) {
             return Err(io::Error::other("書き込み中に画像が変更されました").into());
         }
+        // 自分が開いたままだと、差し替えられない環境がある（Windows）
+        drop(file);
         // 読み取り専用の画像でも一時ファイルには書けるように、権限は最後に合わせる
-        out.set_permissions(before.permissions())?;
-        temp.persist(path).map_err(|e| e.error)?;
+        swap(temp, path, Some(before.permissions()))?;
         sync_dir(path)?;
         Ok(Written {
             metadata: new,
@@ -168,8 +169,9 @@ pub fn carry_texts(from: &Path, to: &Path) -> Result<bool> {
     if read_metadata(&temp)?.info != metadata(new_format, &new_layout).info {
         return Err(MetaError::Verify);
     }
-    File::open(&temp)?.sync_all()?;
-    temp.persist(to).map_err(|e| e.error)?;
+    File::options().write(true).open(&temp)?.sync_all()?;
+    drop(new);
+    swap(temp, to, None)?;
     Ok(true)
 }
 
@@ -218,6 +220,61 @@ fn temp_file(path: &Path, format: Format) -> Result<tempfile::NamedTempFile> {
         .prefix(TEMP_PREFIX)
         .suffix(&format!(".{}", format.as_str()))
         .tempfile_in(dir)?)
+}
+
+/// 一時ファイルで `to` を差し替える。失敗したら一時ファイルを消し、`to` は変えない。
+#[cfg(not(windows))]
+fn swap(temp: TempPath, to: &Path, permissions: Option<Permissions>) -> io::Result<()> {
+    if let Some(p) = permissions {
+        fs::set_permissions(&temp, p)?;
+    }
+    temp.persist(to).map_err(|e| e.error)
+}
+
+// `persist` は、ほかのソフトが開いているだけで失敗するので使わない
+#[cfg(windows)]
+fn swap(temp: TempPath, to: &Path, permissions: Option<Permissions>) -> io::Result<()> {
+    // 一時ファイルの属性を外す。ほかの属性も消えるので、権限より先に行う
+    let temp = temp.keep().map_err(|e| e.error)?;
+    let result = permissions
+        .map_or(Ok(()), |p| fs::set_permissions(&temp, p))
+        .and_then(|()| replace(&temp, to));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// `from` を `to` に改名する。`to` があれば差し替える。失敗したら、どちらも変わらない。
+#[cfg(not(windows))]
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
+/// `from` を `to` に改名する。`to` があれば、読み取り専用でも差し替える。失敗したら、どちらも変わらない。
+///
+/// 削除を共有せずに開いているソフトがある間は失敗する。
+#[cfg(windows)]
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::metadata(to) {
+        Ok(m) if m.permissions().readonly() => {
+            set_readonly(to, false)?;
+            let result = fs::rename(from, to);
+            if result.is_err() {
+                set_readonly(to, true)?;
+            }
+            result
+        }
+        _ => fs::rename(from, to),
+    }
+}
+
+/// 読み取り専用の属性を変える。
+#[cfg(windows)]
+pub fn set_readonly(path: &Path, on: bool) -> io::Result<()> {
+    let mut p = fs::metadata(path)?.permissions();
+    p.set_readonly(on);
+    fs::set_permissions(path, p)
 }
 
 #[cfg(unix)]

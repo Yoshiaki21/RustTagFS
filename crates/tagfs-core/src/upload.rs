@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use tagfs_meta::{Format, ImageInfo, TEMP_PREFIX, TagUpdate, body_hash, carry_texts, check, read_metadata};
+use tagfs_meta::{Format, ImageInfo, TEMP_PREFIX, TagUpdate, body_hash, carry_texts, check, read_metadata, replace};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -891,7 +891,7 @@ impl Library {
         };
         let trash = self.trash_path(&image.path)?;
         keep_old(&path, &trash)?;
-        fs::rename(&u.path, &path)?;
+        replace(&u.path, &path)?;
         let found = fs::metadata(&path)?;
         let new = Image {
             size: found.len(),
