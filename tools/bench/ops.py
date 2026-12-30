@@ -45,7 +45,7 @@ def show(name, times):
 
 
 def mount():
-    env = os.environ | {"XDG_DATA_HOME": str(root / "data")}
+    env = os.environ | {f"XDG_{k}_HOME": str(root / "data") for k in ("DATA", "STATE", "CONFIG")}
     args = [release / "rusttagfs", "mount", root / "src", root / "mnt"]
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True)
     print(p.stdout.readline().strip())

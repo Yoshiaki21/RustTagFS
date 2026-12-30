@@ -4,6 +4,7 @@
 //! ファイルへの書き込みがまだ済んでおらず、DBのタグを正とする（docs/決定事項.md）。
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -79,6 +80,41 @@ pub(crate) struct Loaded {
     pub tags: Vec<(TagId, String, String)>,
     pub images: HashMap<ImageId, Image>,
     pub pending: HashSet<ImageId>,
+}
+
+/// 残しておく控えの数
+const BACKUPS: usize = 7;
+
+/// DBの控えを、1日1回 `backup/` に取る。DBを開く前に呼ぶこと。取ったら置き場所を返す。
+pub fn backup(path: &Path) -> Result<Option<PathBuf>> {
+    let (Some(dir), true) = (path.parent().map(|d| d.join("backup")), path.exists()) else {
+        return Ok(None);
+    };
+    let to = dir.join(format!("tagfs-{}.db", jiff::Zoned::now().strftime("%Y-%m-%d")));
+    if to.exists() {
+        return Ok(None);
+    }
+    fs::create_dir_all(&dir)?;
+    // 前回が異常終了だと、変更の一部が別のファイル（WAL）に残っている。まとめてから写す
+    let conn = Connection::open(path)?;
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    drop(conn);
+    let temp = dir.join("tagfs.db.tmp");
+    fs::copy(path, &temp)?;
+    fs::File::options().write(true).open(&temp)?.sync_all()?;
+    fs::rename(&temp, &to)?;
+    let mut old = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.starts_with("tagfs-") && name.ends_with(".db") {
+            old.push(name);
+        }
+    }
+    old.sort_unstable();
+    for name in old.iter().rev().skip(BACKUPS) {
+        fs::remove_file(dir.join(name))?;
+    }
+    Ok(Some(to))
 }
 
 pub struct Db {
@@ -370,6 +406,52 @@ impl Tx<'_> {
             .prepare_cached("UPDATE images SET path = ?2, name = ?3 WHERE id = ?1")?;
         q.execute(params![id, db_path(path), name])?;
         Ok(())
+    }
+
+    /// この表示名が使われているか。今回見せていない画像も数える。
+    pub fn has_name(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached("SELECT 1 FROM images WHERE name = ?1")?
+            .exists([name])?)
+    }
+
+    /// 前に読んだとき、本ソフトの印があったか。
+    pub fn was_managed(&self, id: ImageId) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached("SELECT 1 FROM images WHERE id = ?1 AND managed")?
+            .exists([id])?)
+    }
+
+    /// この場所の画像の記録と、書き込み待ちかどうか。
+    pub fn image_at(&self, path: &Path) -> Result<Option<(ImageId, Image, bool)>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT id, name, size, mtime, image_date,
+                 EXISTS (SELECT 1 FROM other_tags WHERE image_id = id),
+                 EXISTS (SELECT 1 FROM pending_writes WHERE image_id = id)
+             FROM images WHERE path = ?1",
+        )?;
+        let row = q.query_row([db_path(path)], |r| {
+            let image = Image {
+                path: path.to_owned(),
+                name: r.get::<_, String>(1)?.into(),
+                size: r.get(2)?,
+                mtime: r.get(3)?,
+                image_date: r.get(4)?,
+                tags: Vec::new(),
+                has_other_tags: r.get(5)?,
+            };
+            Ok((r.get(0)?, image, r.get(6)?))
+        });
+        let Some((id, mut image, waiting)) = row.optional()? else {
+            return Ok(None);
+        };
+        let mut q = self
+            .0
+            .prepare_cached("SELECT tag_id FROM image_tags WHERE image_id = ?1 ORDER BY position")?;
+        image.tags = q.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(Some((id, image, waiting)))
     }
 
     /// 使われている表示名のすべて。

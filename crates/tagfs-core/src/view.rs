@@ -1,5 +1,6 @@
 //! 仮想フォルダの見え方。索引だけを見て答え、ファイルにもDBにも触らない。
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -84,6 +85,14 @@ impl Index {
         match id {
             FolderId::Untagged => Some(self.untagged()),
             FolderId::Tag(tag) => self.tag_folder(tag),
+        }
+    }
+
+    /// 仮想フォルダの、マウント先からの相対パス。なくなっていれば `None`。
+    pub fn folder_path(&self, id: FolderId) -> Option<PathBuf> {
+        match id {
+            FolderId::Untagged => Some(UNTAGGED.into()),
+            FolderId::Tag(tag) => Some(Path::new(TAGGED).join(&**self.tag_name(tag)?)),
         }
     }
 

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -11,6 +12,7 @@ use tagfs_core::{Attr, Entry, FolderId, Library, Listener, Node, OpError, OpenFi
 use tracing::{debug, error, warn};
 
 use crate::ino::{decode, encode};
+use crate::refresh::{self, Stopped};
 
 /// カーネルが属性と名前を覚えておく時間。
 const TTL: Duration = Duration::from_secs(60);
@@ -145,10 +147,11 @@ fn errno(what: &str, e: OpError) -> Errno {
 pub(crate) struct Kernel {
     notifier: Notifier,
     names: Mutex<Sender<(INodeNo, String)>>,
+    folders: Mutex<Sender<Vec<Node>>>,
 }
 
 impl Kernel {
-    pub fn new(notifier: Notifier) -> Self {
+    pub fn new(notifier: Notifier, library: &Arc<Library>, mount: &Path, stopped: &Stopped) -> Self {
         // カーネルは、応答を待っている間フォルダをロックしている。応答する側で伝えると互いに待ち続けるため、別のスレッドで送る
         let (names, receive) = channel::<(INodeNo, String)>();
         let sender = notifier.clone();
@@ -157,9 +160,13 @@ impl Kernel {
                 sent(sender.inval_entry(parent, name.as_ref()));
             }
         });
+        let (folders, receive) = channel();
+        let (library, mount, stopped) = (Arc::downgrade(library), mount.to_owned(), stopped.clone());
+        std::thread::spawn(move || refresh::run(&receive, &library, &mount, &stopped));
         Self {
             notifier,
             names: Mutex::new(names),
+            folders: Mutex::new(folders),
         }
     }
 }
@@ -180,6 +187,13 @@ impl Listener for Kernel {
         if let Some(parent) = encode(Node::Folder(folder)) {
             let names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = names.send((parent, name.to_owned()));
+        }
+    }
+
+    fn refresh(&self, folders: &[Node]) {
+        if !folders.is_empty() {
+            let send = self.folders.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = send.send(folders.to_vec());
         }
     }
 }

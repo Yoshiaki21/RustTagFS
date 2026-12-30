@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 flate2.workspace = true
 jiff.workspace = true
+notify.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true
 tagfs-meta.workspace = true

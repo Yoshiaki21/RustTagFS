@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tagfs_meta::{Format, MetaError};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::db::Db;
@@ -95,14 +95,22 @@ impl Library {
         }
         more(&tx)?;
         tx.commit()?;
+        for c in &changes {
+            debug!(target: "operation", "変更: {} → {}（タグ {:?} → {:?}）", c.old.path.display(), c.new.path.display(), c.old.tags, c.new.tags);
+        }
         for c in changes.iter().filter(|c| write.contains(&c.id)) {
             self.queue.notify(c.id, c.old.nodes(c.id));
         }
         self.queue.push(write);
         let mut gone = Vec::new();
+        let mut folders = HashSet::new();
         {
             let mut index = self.index_mut();
             for c in changes {
+                if c.old.name != c.new.name || c.old.folders() != c.new.folders() {
+                    folders.extend(c.old.folders());
+                    folders.extend(c.new.folders());
+                }
                 let kept = |f: &FolderId| c.old.name == c.new.name && c.new.folders().contains(f);
                 gone.extend(
                     c.old
@@ -116,8 +124,23 @@ impl Library {
         }
         if let Some(l) = self.listener() {
             gone.iter().for_each(|(f, n)| l.changed_name(*f, n));
+            l.refresh(&folders.into_iter().map(Node::Folder).collect::<Vec<_>>());
         }
         Ok(())
+    }
+
+    /// 外部での変更で変わったフォルダを、表示しているソフトに伝える。
+    pub(crate) fn tell(&self, changes: &[(Image, Image)]) {
+        let Some(l) = self.listener() else { return };
+        let mut folders = HashSet::new();
+        for (old, new) in changes {
+            for f in old.folders().into_iter().filter(|f| !new.is_in(*f)) {
+                l.changed_name(f, &old.name);
+            }
+            folders.extend(old.folders());
+            folders.extend(new.folders());
+        }
+        l.refresh(&folders.into_iter().map(Node::Folder).collect::<Vec<_>>());
     }
 
     /// `タグあり` にフォルダを作る。
@@ -146,7 +169,7 @@ impl Library {
         };
         let mut db = self.db();
         let changes = self.tag_changes(id, |i| i.tags.retain(|t| *t != id))?;
-        info!("タグを消します: {name}（{} 枚）", changes.len());
+        info!(target: "operation", "タグを消します: {name}（{} 枚）", changes.len());
         self.apply(&mut db, changes, |tx| tx.remove_tag(id))?;
         self.index_mut().remove_tag(id);
         Ok(())
@@ -238,7 +261,7 @@ impl Library {
         }
         self.queue.forget(id);
         self.index_mut().remove(id);
-        info!("{} を {} へ移しました", image.path.display(), to.display());
+        info!(target: "operation", "{} を {} へ移しました", image.path.display(), to.display());
         Ok(())
     }
 

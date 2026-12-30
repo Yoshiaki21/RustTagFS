@@ -1,6 +1,7 @@
 //! 元フォルダの走査。
 
 use std::fs::{self, Metadata};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,21 +50,50 @@ pub(crate) fn mtime_nanos(m: &Metadata) -> Result<i64> {
 pub(crate) fn scan(root: &Path) -> Result<Scan> {
     // 元フォルダ自体が読めないときは、画像なしとみなさずにエラーにする
     fs::read_dir(root)?;
+    Ok(run(root, Path::new(""), true))
+}
+
+/// 元フォルダの中の `dir` より下だけを走査する。動いている間に使うので、一時ファイルには触らない。
+pub(crate) fn scan_dir(root: &Path, dir: &Path) -> Scan {
+    run(root, dir, false)
+}
+
+/// この場所にある対象の画像。なければ `None`。
+pub(crate) fn find(root: &Path, path: &Path) -> Result<Option<Found>> {
+    if !path.file_name().and_then(|n| n.to_str()).is_some_and(is_target) || path.to_str().is_none() {
+        return Ok(None);
+    }
+    use io::ErrorKind::{NotADirectory, NotFound};
+    match root.join(path).symlink_metadata() {
+        Ok(m) if m.is_file() => Ok(Some(Found {
+            path: path.to_owned(),
+            size: m.len(),
+            mtime: mtime_nanos(&m)?,
+        })),
+        Ok(_) => Ok(None),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `clean` なら、前回の残りの一時ファイルを消す。
+fn run(root: &Path, dir: &Path, clean: bool) -> Scan {
     let files = Mutex::new(Vec::new());
     let errors = AtomicUsize::new(0);
-    rayon::scope(|s| walk(s, root, PathBuf::new(), &files, &errors));
+    rayon::scope(|s| walk(s, root, dir.to_owned(), clean, &files, &errors));
     let mut files = files.into_inner().unwrap_or_else(|e| e.into_inner());
     files.sort_unstable_by(|a: &Found, b| a.path.cmp(&b.path));
-    Ok(Scan {
+    Scan {
         files,
         errors: errors.into_inner(),
-    })
+    }
 }
 
 fn walk<'s>(
     scope: &rayon::Scope<'s>,
     root: &'s Path,
     dir: PathBuf,
+    clean: bool,
     files: &'s Mutex<Vec<Found>>,
     errors: &'s AtomicUsize,
 ) {
@@ -73,6 +103,8 @@ fn walk<'s>(
     };
     let entries = match fs::read_dir(root.join(&dir)) {
         Ok(e) => e,
+        // 走査している間に消された
+        Err(e) if !clean && e.kind() == io::ErrorKind::NotFound => return,
         Err(e) => return failed(&dir, &e),
     };
     let mut found = Vec::new();
@@ -91,7 +123,7 @@ fn walk<'s>(
             if dir.as_os_str().is_empty() && (name == TRASH_DIR || name == WORK_DIR) {
                 continue;
             }
-            scope.spawn(move |s| walk(s, root, path, files, errors));
+            scope.spawn(move |s| walk(s, root, path, clean, files, errors));
         } else if kind.is_file() {
             let Some(text) = path.to_str() else {
                 if Format::from_extension(&name.to_string_lossy()).is_some() {
@@ -100,6 +132,9 @@ fn walk<'s>(
                 continue;
             };
             if name.to_string_lossy().starts_with(TEMP_PREFIX) {
+                if !clean {
+                    continue;
+                }
                 // 差し替える前に落ちたときの残り。元の画像は無事なので消す
                 match fs::remove_file(root.join(&path)) {
                     Ok(()) => info!("書きかけの一時ファイルを消しました: {}", path.display()),
@@ -116,6 +151,7 @@ fn walk<'s>(
                 .and_then(|m| Ok((m.len(), mtime_nanos(&m)?)))
             {
                 Ok((size, mtime)) => found.push(Found { path, size, mtime }),
+                Err(crate::Error::Io(e)) if !clean && e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => failed(&path, &e),
             }
         }

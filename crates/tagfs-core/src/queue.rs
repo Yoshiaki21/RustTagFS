@@ -6,9 +6,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tagfs_meta::TagUpdate;
+use tagfs_meta::{TagUpdate, check};
 use tracing::{debug, error, warn};
 
 use crate::db::FileState;
@@ -16,6 +16,15 @@ use crate::index::ImageId;
 use crate::ops::OpError;
 use crate::scan::mtime_nanos;
 use crate::{Library, Node};
+
+/// 外部で保存された画像に書くまで、最後の変更から待つ時間（指示書7章）。
+pub(crate) const SETTLE: Duration = Duration::from_secs(2);
+
+/// 更新時刻が、ついさっきか。
+pub(crate) fn is_recent(mtime: i64) -> bool {
+    let at = UNIX_EPOCH + Duration::from_nanos(u64::try_from(mtime).unwrap_or(0));
+    SystemTime::now().duration_since(at).is_ok_and(|d| d < SETTLE)
+}
 
 #[derive(Default)]
 struct State {
@@ -32,6 +41,8 @@ struct State {
     /// 失敗した画像の再試行の予定
     retry: BTreeSet<(Instant, ImageId)>,
     failures: HashMap<ImageId, u32>,
+    /// この時刻までは書かない画像。外部で保存されたばかりで、まだ書いている途中かもしれないもの
+    held: HashMap<ImageId, Instant>,
     /// 書き終えたときに、カーネルへ知らせるもの。今のフォルダのほかに、移動前のフォルダの inode も使われうる
     notify: HashMap<ImageId, HashSet<Node>>,
     next: u64,
@@ -46,9 +57,13 @@ impl State {
         }
     }
 
+    fn is_held(&self, id: ImageId) -> bool {
+        self.held.get(&id).is_some_and(|at| *at > Instant::now())
+    }
+
     /// 今すぐ書ける画像を取り出す。
     fn take(&mut self) -> Option<ImageId> {
-        let free = |id: &ImageId| !self.locked.contains(id) && !self.open.contains_key(id);
+        let free = |id: &ImageId| !self.locked.contains(id) && !self.open.contains_key(id) && !self.is_held(*id);
         let at = self.ready.iter().position(free)?;
         let id = self.ready.remove(at)?;
         self.listed.remove(&id);
@@ -114,6 +129,17 @@ impl Queue {
         s.waiting.remove(&id);
         s.failures.remove(&id);
         s.notify.remove(&id);
+        s.held.remove(&id);
+    }
+
+    /// しばらく書かないようにする。時間が来たら、待っている画像を書く。
+    pub fn hold(&self, id: ImageId, time: Duration) {
+        let at = Instant::now() + time;
+        let mut s = self.state();
+        s.held.insert(id, at);
+        s.retry.insert((at, id));
+        drop(s);
+        self.changed.notify_all();
     }
 
     /// 画像を占有する。ほかが使い終わるまで待つ。
@@ -215,7 +241,7 @@ impl Library {
         while !s.locked.is_empty()
             || s.ready
                 .iter()
-                .any(|id| s.waiting.contains_key(id) && !s.open.contains_key(id))
+                .any(|id| s.waiting.contains_key(id) && !s.open.contains_key(id) && !s.is_held(*id))
         {
             s = self.queue.wait(s);
         }
@@ -268,6 +294,9 @@ impl Library {
             let now = Instant::now();
             while let Some((at, id)) = s.retry.first().copied().filter(|(at, _)| *at <= now) {
                 s.retry.remove(&(at, id));
+                if s.held.get(&id).is_some_and(|t| *t <= now) {
+                    s.held.remove(&id);
+                }
                 s.list(id);
             }
             if let Some(id) = s.take() {
@@ -296,7 +325,11 @@ impl Library {
     }
 
     /// 書き込み待ちなら今すぐ書く。画像を占有した状態で呼ぶこと。ファイルを差し替えたら真を返す。
+    /// 外部で保存されたばかりの画像は、書かずに偽を返す。
     pub(crate) fn write_now(&self, id: ImageId) -> Result<bool, OpError> {
+        if self.queue.state().is_held(id) {
+            return Ok(false);
+        }
         let (number, image, subjects, backup) = {
             // DBのロックを持つ間に番号とタグを読むので、番号とタグの組が食い違わない
             let db = self.db();
@@ -320,8 +353,24 @@ impl Library {
             (number, image, subjects, db.xmp(id)?)
         };
         let path = self.root().join(&image.path);
-        let found = std::fs::metadata(&path)?;
-        let external = (found.len(), mtime_nanos(&found)?) != (image.size, image.mtime);
+        let found = match std::fs::metadata(&path) {
+            // 外部で移動か削除をされた。監視のスレッドが反映するのを待つ
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.queue.hold(id, SETTLE);
+                return Ok(false);
+            }
+            r => r?,
+        };
+        let mtime = mtime_nanos(&found)?;
+        let external = (found.len(), mtime) != (image.size, image.mtime);
+        if external {
+            if is_recent(mtime) {
+                self.queue.hold(id, SETTLE);
+                return Ok(false);
+            }
+            // 保存の途中で止まった画像には書かない
+            check(&path)?;
+        }
         let to = TagUpdate {
             subjects: &subjects,
             image_date: image.shown_time(),
@@ -360,7 +409,7 @@ impl Library {
                 s.notify.remove(&id);
             }
         }
-        debug!("タグを書きました: {} {subjects:?}", image.path.display());
+        debug!(target: "operation", "タグを書きました: {} {subjects:?}", image.path.display());
         Ok(w.changed)
     }
 }

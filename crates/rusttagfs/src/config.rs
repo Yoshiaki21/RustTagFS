@@ -1,0 +1,90 @@
+//! 設定ファイル（`~/.config/rusttagfs/config.toml`）。
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// 書かれていない項目は初期値になる。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// ExifTool の場所
+    pub exiftool: PathBuf,
+    pub log: Log,
+}
+
+/// ログファイルに書くもの。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Log {
+    /// 重複をまとめたこと
+    pub duplicates: bool,
+    /// ExifTool で書いたこと
+    pub exiftool: bool,
+    /// ファイル操作の細かい記録。偽でも、`.trash/` への移動など大事なものは残す
+    pub operations: bool,
+    /// 警告とエラー
+    pub errors: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            exiftool: "exiftool".into(),
+            log: Log::default(),
+        }
+    }
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            duplicates: true,
+            exiftool: true,
+            operations: false,
+            errors: true,
+        }
+    }
+}
+
+impl Config {
+    /// `given` は引数で指定された場所。指定がなければ `usual` を読み、それもなければ初期値を使う。
+    pub fn load(given: Option<&Path>, usual: &Path) -> Result<Self, String> {
+        let path = given.unwrap_or(usual);
+        let text = match fs::read_to_string(path) {
+            Err(e) if given.is_none() && e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            r => r.map_err(|e| format!("設定ファイル {} を読めません: {e}", path.display()))?,
+        };
+        toml::from_str(&text).map_err(|e| format!("設定ファイル {} に誤りがあります: {e}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 設定を読む() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(Config::load(None, &path).unwrap(), Config::default());
+        assert!(
+            Config::load(Some(&path), &path).is_err(),
+            "指定されたファイルがなければエラー"
+        );
+        fs::write(&path, "exiftool = '/opt/exiftool'\n[log]\noperations = true\n").unwrap();
+        let c = Config::load(None, &path).unwrap();
+        assert_eq!(c.exiftool, Path::new("/opt/exiftool"));
+        assert!(c.log.operations && c.log.errors);
+        fs::write(&path, "[log]\noperation = true\n").unwrap();
+        assert!(Config::load(None, &path).unwrap_err().contains("operation"));
+    }
+
+    #[test]
+    fn 見本は初期値と同じ() {
+        let sample = include_str!("../../../docs/config.toml");
+        assert_eq!(toml::from_str::<Config>(sample).unwrap(), Config::default());
+    }
+}

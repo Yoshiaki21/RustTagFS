@@ -3,18 +3,23 @@
 
 mod fs;
 mod ino;
+mod refresh;
 
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use fuser::{Config, MountOption, Session, SessionUnmounter};
 use tagfs_core::Library;
 
 use fs::{Kernel, TagFs};
+use refresh::Stopped;
 
 /// マウントした仮想フォルダ。破棄するとアンマウントされる。
-pub struct Mounted(Session<TagFs>);
+pub struct Mounted {
+    session: Session<TagFs>,
+    stopped: Stopped,
+}
 
 impl Mounted {
     /// マウントする。応答は `run` を呼ぶまで始まらない。
@@ -39,17 +44,46 @@ impl Mounted {
             }
             r => r,
         }?;
-        library.set_listener(Box::new(Kernel::new(session.notifier())));
-        Ok(Self(session))
+        let stopped = Stopped::default();
+        library.set_listener(Box::new(Kernel::new(
+            session.notifier(),
+            &library,
+            mount_point,
+            &stopped,
+        )));
+        Ok(Self { session, stopped })
     }
 
     /// 別のスレッドからアンマウントするためのもの。
-    pub fn unmounter(&mut self) -> SessionUnmounter {
-        self.0.unmount_callable()
+    pub fn unmounter(&mut self) -> Unmounter {
+        Unmounter {
+            session: self.session.unmount_callable(),
+            stopped: self.stopped.clone(),
+        }
     }
 
     /// アンマウントされるまで応答を続ける。
     pub fn run(self) -> io::Result<()> {
-        self.0.run()
+        self.session.run()
+    }
+}
+
+/// アンマウントするもの。
+pub struct Unmounter {
+    session: SessionUnmounter,
+    stopped: Stopped,
+}
+
+impl Unmounter {
+    /// 使用中なら失敗する。その場合はマウントしたままなので、もう一度呼べる。
+    pub fn unmount(&mut self) -> io::Result<()> {
+        // 自分がマウント先に触っているせいで失敗しないようにする。
+        // 触っている間の応答にはこのロックが要らないので、待っても固まらない
+        *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        let result = self.session.unmount();
+        if result.is_err() {
+            *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        }
+        result
     }
 }

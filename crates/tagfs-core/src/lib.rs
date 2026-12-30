@@ -10,8 +10,9 @@ mod scan;
 mod tags;
 mod upload;
 mod view;
+mod watch;
 
-pub use db::Db;
+pub use db::{Db, backup as backup_db};
 pub use index::{Folder, Image, ImageId, Index, TagId};
 pub use library::{Library, Listener, StartReport};
 pub use ops::OpError;
@@ -20,6 +21,7 @@ pub use scan::is_target;
 pub use tags::{TagError, TagName};
 pub use upload::OpenFile;
 pub use view::{Attr, Entry, FolderId, Node, TAGGED, UNTAGGED};
+pub use watch::Watcher;
 
 /// 元フォルダの直下に置く、本ソフトの作業用フォルダ
 pub const WORK_DIR: &str = ".rusttagfs";

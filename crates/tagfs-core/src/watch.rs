@@ -1,0 +1,605 @@
+//! 元フォルダの監視（指示書8章）。
+//!
+//! 通知は「どこを見直すか」を知るためだけに使い、何が起きたかは、元フォルダと索引を見比べて決める。
+//! 自分の書き込みは、大きさと更新時刻が索引と一致するので、見直しても何も起きない。
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use notify::{Config, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher as _};
+use rayon::prelude::*;
+use tagfs_meta::{MetaError, Metadata, TEMP_PREFIX, check, read_metadata};
+use tracing::{debug, error, info, warn};
+
+use crate::index::{Image, ImageId};
+use crate::library::decide;
+use crate::ops::{Change, OpError};
+use crate::queue::{SETTLE, is_recent};
+use crate::scan::{Found, find, scan_dir};
+use crate::{Library, Node, TRASH_DIR, WORK_DIR, names};
+
+type Result<T> = std::result::Result<T, OpError>;
+
+/// 最後の通知から見直すまでの時間。続けて来る通知をまとめる。
+const QUIET: Duration = Duration::from_millis(200);
+/// 見つからなくなった画像の記録を消すまでの時間。
+/// 消してから作り直すソフトで保存されたときに、同じ画像とみなせるようにする。
+const GONE: Duration = Duration::from_secs(2);
+/// 画像がすべて見えなくなったとき、次に確かめるまでの時間
+const ALL_GONE: Duration = Duration::from_secs(60);
+/// 1回のトランザクションで扱う枚数。多すぎると、その間の操作を待たせる
+const CHUNK: usize = 100;
+
+enum Message {
+    /// 見直す場所（元フォルダからの相対パス）。空のパスは全体
+    Look(Vec<PathBuf>),
+    Stop,
+}
+
+/// 監視しているスレッド。`finish` で止める。
+pub struct Watcher {
+    _notify: RecommendedWatcher,
+    send: Sender<Message>,
+    thread: JoinHandle<()>,
+}
+
+impl Watcher {
+    pub fn start(library: &Arc<Library>) -> std::result::Result<Self, String> {
+        let (send, receive) = channel();
+        let (events, root) = (send.clone(), library.root().to_owned());
+        let handler = move |event: notify::Result<notify::Event>| {
+            let places = match event {
+                Ok(e) if e.need_rescan() => {
+                    warn!("元フォルダの変更の通知があふれたため、全体を見直します");
+                    vec![PathBuf::new()]
+                }
+                Ok(e) if matches!(e.kind, EventKind::Access(_)) => return,
+                Ok(e) => e.paths.iter().filter_map(|p| place(&root, p)).collect(),
+                Err(e) => {
+                    error!("元フォルダの監視で問題が起きたため、全体を見直します: {e}");
+                    vec![PathBuf::new()]
+                }
+            };
+            if !places.is_empty() {
+                let _ = events.send(Message::Look(places));
+            }
+        };
+        let config = Config::default()
+            .with_follow_symlinks(false)
+            .with_event_kinds(EventKindMask::CORE);
+        let mut notify = RecommendedWatcher::new(handler, config).map_err(|e| e.to_string())?;
+        notify
+            .watch(library.root(), RecursiveMode::Recursive)
+            .map_err(|e| e.to_string())?;
+        // 起動時の走査から監視を始めるまでの間の変更を拾う
+        let _ = send.send(Message::Look(vec![PathBuf::new()]));
+        let watch = Watch {
+            library: library.clone(),
+            due: HashMap::new(),
+            missing: HashMap::new(),
+        };
+        let thread = std::thread::spawn(move || watch.run(&receive));
+        Ok(Self {
+            _notify: notify,
+            send,
+            thread,
+        })
+    }
+
+    pub fn finish(self) {
+        let _ = self.send.send(Message::Stop);
+        if self.thread.join().is_err() {
+            error!("監視スレッドが異常終了しました");
+        }
+    }
+}
+
+/// 見直す必要のある場所なら、元フォルダからの相対パスにする。
+fn place(root: &Path, path: &Path) -> Option<PathBuf> {
+    let path = path.strip_prefix(root).ok()?;
+    let first = path.iter().next();
+    let own = first.is_some_and(|n| n == TRASH_DIR || n == WORK_DIR);
+    let temporary = path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with(TEMP_PREFIX));
+    (!own && !temporary).then(|| path.to_owned())
+}
+
+struct Watch {
+    library: Arc<Library>,
+    /// 見直す場所と時刻
+    due: HashMap<PathBuf, Instant>,
+    /// 見つからなくなった画像と、記録を消す時刻
+    missing: HashMap<ImageId, Instant>,
+}
+
+/// 読み終えた画像。
+struct Read {
+    found: Found,
+    meta: Option<Metadata>,
+}
+
+impl Watch {
+    fn run(mut self, receive: &Receiver<Message>) {
+        loop {
+            let next = self.due.values().chain(self.missing.values()).min();
+            let first = match next {
+                Some(at) => receive.recv_timeout(at.saturating_duration_since(Instant::now())),
+                None => receive.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let first = match first {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            for m in first.into_iter().chain(receive.try_iter()) {
+                match m {
+                    Message::Look(places) => places.into_iter().for_each(|p| self.look(p, QUIET)),
+                    Message::Stop => return,
+                }
+            }
+            let now = Instant::now();
+            let places: HashSet<_> = self.due.extract_if(|_, at| *at <= now).map(|(p, _)| p).collect();
+            if !places.is_empty() {
+                self.compare(places);
+            }
+            self.remove_missing();
+        }
+    }
+
+    fn look(&mut self, place: PathBuf, after: Duration) {
+        self.due.insert(place, Instant::now() + after);
+    }
+
+    /// これらの場所を索引と見比べ、違いを反映する。
+    fn compare(&mut self, places: HashSet<PathBuf>) {
+        let library = self.library.clone();
+        let root = library.root();
+        let (mut found, mut errors) = (HashMap::new(), 0);
+        for place in &places {
+            match find(root, place) {
+                Ok(Some(f)) => {
+                    found.insert(f.path.clone(), f);
+                }
+                Ok(None) if root.join(place).symlink_metadata().is_ok_and(|m| m.is_dir()) => {
+                    let scan = scan_dir(root, place);
+                    errors += scan.errors;
+                    found.extend(scan.files.into_iter().map(|f| (f.path.clone(), f)));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("{} を読めません: {e}", place.display());
+                    errors += 1;
+                }
+            }
+        }
+        let mut changed = Vec::new();
+        for (id, image) in library.index().images() {
+            if !image.path.ancestors().any(|p| places.contains(p)) {
+                continue;
+            }
+            match found.remove(&image.path) {
+                Some(f) => {
+                    self.missing.remove(&id);
+                    if (f.size, f.mtime) != (image.size, image.mtime) {
+                        changed.push((id, f));
+                    }
+                }
+                // 読めない場所があるときは、消えたとみなさない
+                None if errors == 0 => {
+                    self.missing.entry(id).or_insert_with(|| Instant::now() + GONE);
+                }
+                None => {}
+            }
+        }
+        let mut new: Vec<_> = found.into_values().collect();
+        // 名前の番号が、見つかった順に左右されないようにする
+        new.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        self.follow_moves(&mut new);
+
+        let read: Vec<_> = changed
+            .into_par_iter()
+            .map(|(id, f)| (Some(id), f))
+            .chain(new.into_par_iter().map(|f| (None, f)))
+            .map(|(id, f)| (id, read(root, f)))
+            .collect();
+        let mut new = Vec::new();
+        for (id, result) in read {
+            match (id, result) {
+                // 書いている途中かもしれないので、少し待って読み直す
+                (_, Err(path)) => self.look(path, Duration::from_secs(1)),
+                (Some(id), Ok(r)) => {
+                    let path = r.found.path.clone();
+                    match self.library.changed_outside(id, r) {
+                        Ok(true) => {}
+                        Ok(false) => self.look(path, QUIET),
+                        Err(e) => error!("{} の変更を反映できません: {e}", path.display()),
+                    }
+                }
+                (None, Ok(r)) => new.push(r),
+            }
+        }
+        while !new.is_empty() {
+            let rest = new.split_off(new.len().min(CHUNK));
+            let paths: Vec<_> = new.iter().map(|r| r.found.path.clone()).collect();
+            match self.library.added_outside(std::mem::replace(&mut new, rest)) {
+                Ok(again) => again.into_iter().for_each(|p| self.look(p, QUIET)),
+                Err(e) => {
+                    for p in paths {
+                        error!("{} を追加できません: {e}", p.display());
+                    }
+                }
+            }
+        }
+    }
+
+    /// 大きさと更新時刻が一致する組を、移動・改名とみなす。候補が2つ以上あれば決めつけない。
+    fn follow_moves(&mut self, new: &mut Vec<Found>) {
+        if new.is_empty() || self.missing.is_empty() {
+            return;
+        }
+        let mut gone: HashMap<(u64, i64), Vec<ImageId>> = HashMap::new();
+        {
+            let index = self.library.index();
+            for id in self.missing.keys() {
+                if let Some(i) = index.image(*id) {
+                    gone.entry((i.size, i.mtime)).or_default().push(*id);
+                }
+            }
+        }
+        let mut same: HashMap<(u64, i64), usize> = HashMap::new();
+        for f in new.iter() {
+            *same.entry((f.size, f.mtime)).or_default() += 1;
+        }
+        let library = self.library.clone();
+        new.retain(|f| {
+            let key = (f.size, f.mtime);
+            let Some([id]) = gone.get(&key).map(Vec::as_slice) else {
+                return true;
+            };
+            if same[&key] != 1 {
+                return true;
+            }
+            match library.moved_outside(*id, f) {
+                Ok(true) => {
+                    self.missing.remove(id);
+                    false
+                }
+                Ok(false) => true,
+                Err(e) => {
+                    error!("{} への移動を反映できません: {e}", f.path.display());
+                    true
+                }
+            }
+        });
+    }
+
+    fn remove_missing(&mut self) {
+        let now = Instant::now();
+        let mut ids: Vec<_> = self.missing.extract_if(|_, at| *at <= now).map(|(id, _)| id).collect();
+        while !ids.is_empty() {
+            let rest = ids.split_off(ids.len().min(CHUNK));
+            // 残りの分も数えて、すべてなくなるかを判断する
+            match self.library.removed_outside(&ids, rest.len()) {
+                Ok(Removed::Done(back)) => back.into_iter().for_each(|p| self.look(p, QUIET)),
+                Ok(Removed::Everything) => {
+                    warn!(
+                        "元フォルダの画像がすべて見えなくなりました。記録は残します。\
+                         ドライブが接続されているか確かめ、起動し直してください"
+                    );
+                    let at = Instant::now() + ALL_GONE;
+                    self.missing.extend(ids.into_iter().chain(rest).map(|id| (id, at)));
+                    return;
+                }
+                Err(e) => error!("消えた画像を反映できません: {e}"),
+            }
+            ids = rest;
+        }
+    }
+}
+
+/// 画像を読む。書いている途中に見えれば、パスを `Err` で返す。
+fn read(root: &Path, found: Found) -> std::result::Result<Read, PathBuf> {
+    let path = root.join(&found.path);
+    let meta = match check(&path) {
+        Ok(m) => Some(m),
+        Err(MetaError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Err(found.path),
+        Err(_) if is_recent(found.mtime) => return Err(found.path),
+        // 途中で切れていても、読めるところまでは使う（起動時の走査と同じ）
+        Err(e) => {
+            warn!("{}: {e}", found.path.display());
+            read_metadata(&path).ok()
+        }
+    };
+    Ok(Read { found, meta })
+}
+
+enum Removed {
+    /// 消した。実際にはあった画像のパスを返す
+    Done(Vec<PathBuf>),
+    /// 1枚も残らないので、何もしなかった
+    Everything,
+}
+
+impl Library {
+    /// ファイルが、調べたときのままか。
+    fn still(&self, f: &Found) -> bool {
+        find(self.root(), &f.path).is_ok_and(|now| now.as_ref() == Some(f))
+    }
+
+    /// 外部で書き換えられた画像を読み直した結果を反映する。その間にまた変わっていれば偽を返す。
+    fn changed_outside(&self, id: ImageId, r: Read) -> Result<bool> {
+        let (old, new) = {
+            // 自分の書き込みの途中なら、終わるまで待ってから比べる
+            let _lock = self.queue.lock(id);
+            let mut db = self.db();
+            let Some(old) = self.index().image(id).cloned() else {
+                return Ok(false);
+            };
+            if old.path != r.found.path || !self.still(&r.found) {
+                return Ok(false);
+            }
+            if (old.size, old.mtime) == (r.found.size, r.found.mtime) {
+                return Ok(true);
+            }
+            let waiting = self.queue.is_waiting(id);
+            // 前は途中までしか書かれておらず読めなかったなら、編集ではなく、書き終わっただけとみなす
+            let unread = !waiting && old.is_untagged() && db.info(id)?.is_none();
+            let mut tags = Vec::new();
+            let tx = db.transaction()?;
+            let known = if unread {
+                None
+            } else {
+                Some((&old, tx.was_managed(id)?))
+            };
+            let (record, restore) = decide(r.found, old.name.to_string(), known, waiting, r.meta, |tag| {
+                let (id, new) = tx.tag(tag)?;
+                if new {
+                    tags.push((id, tag.as_str().to_owned(), tag.key()));
+                }
+                Ok(id)
+            })?;
+            tx.put(Some(id), &record)?;
+            if restore {
+                tx.queue_write(id)?;
+            }
+            tx.commit()?;
+            let new = record.image.clone();
+            self.add_tags(tags);
+            // 編集ソフトの保存と重ならないよう、落ち着いてから書く
+            if restore || waiting {
+                self.queue.hold(id, SETTLE);
+                self.queue.push([id]);
+            }
+            self.index_mut().put(id, record.image);
+            (old, new)
+        };
+        info!(target: "operation", "外部での変更を反映しました: {}", new.path.display());
+        if let Some(l) = self.listener() {
+            // 占有を解いてから伝える。カーネルが読み込みの応答を待っていると、伝え終わらないため
+            let nodes: HashSet<Node> = old.nodes(id).into_iter().chain(new.nodes(id)).collect();
+            l.rewritten(&nodes.into_iter().collect::<Vec<_>>());
+        }
+        self.tell(&[(old, new)]);
+        Ok(true)
+    }
+
+    /// 外部で追加された画像。調べた後に変わっていたもののパスを返す。
+    fn added_outside(&self, read: Vec<Read>) -> Result<Vec<PathBuf>> {
+        let mut again = Vec::new();
+        let mut added = Vec::new();
+        {
+            let mut db = self.db();
+            // 仮想フォルダからの取り込みと重なったものを除く
+            let known: HashSet<PathBuf> = {
+                let wanted: HashSet<&Path> = read.iter().map(|r| &*r.found.path).collect();
+                let index = self.index();
+                let paths = index.images().map(|(_, i)| &i.path);
+                paths.filter(|p| wanted.contains(&***p)).cloned().collect()
+            };
+            let mut tags = Vec::new();
+            let tx = db.transaction()?;
+            for r in read {
+                if known.contains(&r.found.path) {
+                    continue;
+                }
+                if !self.still(&r.found) {
+                    again.push(r.found.path);
+                    continue;
+                }
+                // 起動時に確かめられず、見せていなかった画像かもしれない
+                let hidden = tx.image_at(&r.found.path)?;
+                let name = match &hidden {
+                    Some((_, i, _)) => i.name.to_string(),
+                    None => {
+                        let file = r.found.path.file_name().unwrap_or_default().to_string_lossy();
+                        unused_name(&tx, &file)?
+                    }
+                };
+                if let Some((id, i, waiting)) = &hidden
+                    && (i.size, i.mtime) == (r.found.size, r.found.mtime)
+                {
+                    added.push((*id, i.clone(), *waiting));
+                    continue;
+                }
+                let waiting = hidden.as_ref().is_some_and(|(_, _, w)| *w);
+                let old = match &hidden {
+                    Some((id, i, _)) => Some((i, tx.was_managed(*id)?)),
+                    None => None,
+                };
+                let (record, restore) = decide(r.found, name, old, waiting, r.meta, |tag| {
+                    let (id, new) = tx.tag(tag)?;
+                    if new {
+                        tags.push((id, tag.as_str().to_owned(), tag.key()));
+                    }
+                    Ok(id)
+                })?;
+                let id = tx.put(hidden.as_ref().map(|(id, ..)| *id), &record)?;
+                if restore {
+                    tx.queue_write(id)?;
+                }
+                added.push((id, record.image, restore || waiting));
+            }
+            tx.commit()?;
+            self.add_tags(tags);
+            let mut index = self.index_mut();
+            for (id, image, write) in &added {
+                index.put(*id, image.clone());
+                if *write {
+                    self.queue.hold(*id, SETTLE);
+                    self.queue.push([*id]);
+                }
+            }
+        }
+        let mut folders = HashSet::new();
+        for (_, image, _) in &added {
+            info!(target: "operation", "外部で追加されました: {}", image.path.display());
+            folders.extend(image.folders());
+        }
+        if let Some(l) = self.listener() {
+            l.refresh(&folders.into_iter().map(Node::Folder).collect::<Vec<_>>());
+        }
+        Ok(again)
+    }
+
+    /// 外部での移動・改名。違っていれば何もせずに偽を返す。
+    fn moved_outside(&self, id: ImageId, to: &Found) -> Result<bool> {
+        let _lock = self.queue.lock(id);
+        let mut db = self.db();
+        let Some(old) = self.index().image(id).cloned() else {
+            return Ok(false);
+        };
+        let same = (old.size, old.mtime) == (to.size, to.mtime);
+        if !same || !self.still(to) || self.root().join(&old.path).symlink_metadata().is_ok() {
+            return Ok(false);
+        }
+        if self.index().images().any(|(_, i)| i.path == to.path) {
+            return Ok(false);
+        }
+        let file = to.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        // フォルダだけが変わったなら、付いていた番号もそのままにする
+        let keep = old.path.file_name().is_some_and(|n| *n == *file) || *old.name == *file;
+        let tx = db.transaction()?;
+        if tx.image_at(&to.path)?.is_some() {
+            return Ok(false);
+        }
+        let name = if keep {
+            old.name.clone()
+        } else {
+            unused_name(&tx, &file)?.into()
+        };
+        drop(tx);
+        let new = Image {
+            path: to.path.clone(),
+            name,
+            ..old.clone()
+        };
+        info!(target: "operation", "外部で移動されました: {} → {}", old.path.display(), new.path.display());
+        self.apply(&mut db, vec![Change { id, old, new }], |_| Ok(()))?;
+        Ok(true)
+    }
+
+    /// 外部で消された画像の記録を消す。`more` は、このほかに見つからない枚数。
+    fn removed_outside(&self, ids: &[ImageId], more: usize) -> Result<Removed> {
+        // 複数の画像を同時に占有するのはここだけなので、互いに待ち合うことはない
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        let _locks: Vec<_> = ids.iter().map(|id| self.queue.lock(*id)).collect();
+        let mut db = self.db();
+        let (mut gone, mut back) = (Vec::new(), Vec::new());
+        {
+            let images: Vec<_> = {
+                let index = self.index();
+                ids.iter()
+                    .filter_map(|id| Some((*id, index.image(*id)?.clone())))
+                    .collect()
+            };
+            for (id, image) in images {
+                match self.root().join(&image.path).symlink_metadata() {
+                    Err(e) if is_gone(&e) => gone.push((id, image)),
+                    _ => back.push(image.path),
+                }
+            }
+        }
+        if gone.is_empty() {
+            return Ok(Removed::Done(back));
+        }
+        if self.index().image_count() <= gone.len() + more {
+            return Ok(Removed::Everything);
+        }
+        let tx = db.transaction()?;
+        for (id, _) in &gone {
+            tx.remove(*id)?;
+        }
+        tx.commit()?;
+        let mut folders = HashSet::new();
+        for (id, image) in gone {
+            self.queue.forget(id);
+            self.index_mut().remove(id);
+            info!(target: "operation", "外部で消されました: {}", image.path.display());
+            for f in image.folders() {
+                if let Some(l) = self.listener() {
+                    l.changed_name(f, &image.name);
+                }
+                folders.insert(f);
+            }
+        }
+        if let Some(l) = self.listener() {
+            l.refresh(&folders.into_iter().map(Node::Folder).collect::<Vec<_>>());
+        }
+        Ok(Removed::Done(back))
+    }
+
+    fn add_tags(&self, tags: Vec<(i64, String, String)>) {
+        if tags.is_empty() {
+            return;
+        }
+        let mut index = self.index_mut();
+        for (id, name, key) in tags {
+            debug!("新しいタグ: {name}");
+            index.add_tag(id, &name, key);
+        }
+        drop(index);
+        if let Some(l) = self.listener() {
+            l.refresh(&[Node::Tagged]);
+        }
+    }
+}
+
+fn is_gone(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(e.kind(), NotFound | NotADirectory)
+}
+
+fn unused_name(tx: &crate::db::Tx, name: &str) -> crate::Result<String> {
+    if !tx.has_name(name)? {
+        return Ok(name.to_owned());
+    }
+    Ok(names::unique(name, |n| tx.has_name(n).unwrap_or(true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 見直す場所() {
+        let root = Path::new("/元");
+        let at = |p: &str| place(root, Path::new(p)).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(at("/元/a/b.png").as_deref(), Some("a/b.png"));
+        assert_eq!(at("/元").as_deref(), Some(""));
+        let temporary = format!("/元/a/{TEMP_PREFIX}x.png");
+        for p in [
+            "/元/.trash/2026/a.png",
+            "/元/.rusttagfs/staging/x",
+            &temporary,
+            "/外/a.png",
+        ] {
+            assert_eq!(at(p), None, "{p}");
+        }
+    }
+}

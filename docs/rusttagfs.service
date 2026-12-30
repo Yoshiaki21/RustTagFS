@@ -1,0 +1,22 @@
+# ログイン時に自動でマウントする systemd ユーザーサービスの例。
+#
+#   cp docs/rusttagfs.service ~/.config/systemd/user/
+#   （下の2つのパスを自分のフォルダに書き換える）
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now rusttagfs
+#
+# 止めるときは systemctl --user stop rusttagfs。書き込みを終えてからアンマウントする。
+[Unit]
+Description=RustTagFS
+# 元フォルダが別のドライブにあるときは、つながってから始める
+RequiresMountsFor=%h/画像
+
+[Service]
+ExecStart=%h/.cargo/bin/rusttagfs mount %h/画像 %h/タグ
+Restart=on-failure
+RestartSec=10
+# タグの書き込みが多く残っていても、途中で打ち切らない
+TimeoutStopSec=300
+
+[Install]
+WantedBy=default.target

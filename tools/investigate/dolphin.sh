@@ -59,6 +59,11 @@ case $scenario in
   rename) open w --select "$t/風景/a.png"; mark "F2で改名"; act w renamefile; "$here/keys.py" z z Return; settle; shot 1 ;;
   newdir) open w "$t"; mark "フォルダを作る"; act w create_dir; "$here/keys.py" ctrl+a z z Return; settle; shot 1 ;;
   rendir) open w --select "$t/風景"; mark "F2で改名"; act w renamefile; "$here/keys.py" z z Return; settle; shot 1 ;;
+  # 実物で、元フォルダの変更が開いたままの Dolphin に出るかを見る
+  watch) open w "$t/風景"; shot 0
+    cp "$out/new.png" "$work/seed/ext1.png"; exiftool -q -m -overwrite_original -XMP-dc:Subject=風景 "$work/seed/ext1.png"; settle; shot 1-add
+    rm "$work/seed/b.jpg"; for _ in $(seq 60); do [ -e "$t/風景/b.jpg" ] || break; sleep 0.1; done; settle; shot 2-del
+    mv "$work/seed/c.jxl" "$work/seed/c2.jxl"; settle; shot 3-ren ;;
   refresh) open w "$t/風景"; shot 0
     send add タグあり/風景 ext1.png; settle; shot 1-add
     send del タグあり/風景 b.jpg; settle; shot 2-del

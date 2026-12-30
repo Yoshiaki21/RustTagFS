@@ -88,7 +88,7 @@ impl Writer {
         };
         let temp = match direct {
             Err(MetaError::Unsupported(why)) => {
-                info!("{}: ExifTool で書きます（{why}）", path.display());
+                info!(target: "exiftool", "{}: ExifTool で書きます（{why}）", path.display());
                 self.with_exiftool(path, format, to)?
             }
             r => r?,

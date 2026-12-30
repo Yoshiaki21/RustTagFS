@@ -39,7 +39,9 @@ impl Env {
         c.arg("mount")
             .arg(source)
             .arg(mount)
-            .env("XDG_DATA_HOME", self.dir.path().join("data"));
+            .env("XDG_DATA_HOME", self.dir.path().join("data"))
+            .env("XDG_CONFIG_HOME", self.dir.path().join("data"))
+            .env("XDG_STATE_HOME", self.dir.path().join("data"));
         c
     }
 
@@ -138,6 +140,13 @@ pub fn files(e: &Env, dir: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     walk(&e.src(dir), &mut out);
     out
+}
+
+/// ログファイルの中身。別のスレッドが書くので、終了した後に読むこと。
+pub fn log(e: &Env) -> String {
+    let dir = e.dir.path().join("data/rusttagfs");
+    let logs = names(&dir).into_iter().filter(|n| n.ends_with(".log"));
+    logs.map(|n| fs::read_to_string(dir.join(n)).unwrap()).collect()
 }
 
 pub fn trash(e: &Env) -> Vec<PathBuf> {

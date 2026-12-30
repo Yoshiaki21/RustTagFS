@@ -57,8 +57,9 @@
 | メモリの索引（フォルダごとの表） | `crates/tagfs-core/src/index.rs` |
 | 仮想フォルダでの操作（作成・移動・改名・削除・開く） | `crates/tagfs-core/src/ops.rs` |
 | 受け取り（取り込み・コピー・上書き保存）、重複の判定、開いたファイルの読み書き | `crates/tagfs-core/src/upload.rs` |
+| 元フォルダの監視（追加・変更・移動・削除の反映） | `crates/tagfs-core/src/watch.rs` |
 | 裏での書き込み（待ち行列、再試行、終了時の書き切り） | `crates/tagfs-core/src/queue.rs` |
-| DBの表と読み書き | `crates/tagfs-core/src/db.rs` |
+| DBの表と読み書き、1日1回の控え | `crates/tagfs-core/src/db.rs` |
 | タグ名の規則 / 表示名の番号 / 走査と除外 | `crates/tagfs-core/src/{tags,names,scan}.rs` |
 | 形式ごとの構造の解析（trait `Container`） | `crates/tagfs-meta/src/{png,jpeg,jxl}.rs` |
 | XMP の項目の読み取りと書き換え、控えからの引き継ぎ | `crates/tagfs-meta/src/xmp.rs` |
@@ -68,10 +69,13 @@
 | 似た画像の判定 | `crates/tagfs-similar/` |
 | 仮想フォルダの見え方（一覧・検索・属性） | `crates/tagfs-core/src/view.rs` |
 | FUSE の呼び出しの受け口（引数とエラーの変換だけ）、カーネルへの通知 / マウントの設定 | `crates/tagfs-fuse/src/{fs,lib}.rs` |
+| 開いたままの Dolphin の表示を更新させる | `crates/tagfs-fuse/src/refresh.rs` |
 | inode 番号の決め方 | `crates/tagfs-fuse/src/ino.rs` |
 | 呼び出しを記録する調査用FUSE | `crates/tagfs-fuse/examples/probe.rs` |
-| コマンド、二重起動の防止、終了の合図 / DBの置き場所 | `crates/rusttagfs/src/{mount,paths}.rs` |
-| 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,common/mod}.rs` |
+| コマンド、二重起動の防止、終了の合図 / DB・設定・ログの置き場所 | `crates/rusttagfs/src/{mount,paths}.rs` |
+| 設定の項目 / 見本 / 書くログの選び方 | `crates/rusttagfs/src/config.rs`、`docs/config.toml`、`crates/rusttagfs/src/log.rs` |
+| systemd ユーザーサービスの例 / 使い方と実測値 | `docs/rusttagfs.service`、`README.md` |
+| 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 監視と設定 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,watch,common/mod}.rs` |
 | 一覧 / タグ操作と取り込みの速度の計測 | `tools/bench/{list.sh,ops.py}` |
 | Dolphin での手動確認の手順 | `docs/手動確認.md` |
 | 隔離したKDE環境で Dolphin を自動操作する | `tools/investigate/` |
@@ -99,6 +103,12 @@
 - 確定後10秒は、番号が付いた・1枚にまとめた画像も書いた名前で通じる（`cp -p` などが直後に触るため）。その名前への書き込みは別の画像として受ける
 - 上書き保存はタグと、消えた XMP・PNG のテキストを引き継ぐ（寸法などは引き継がない）
 - 強制終了で残った `staging/` の中身は、次の起動で `failed/` へ移す
+
+元フォルダの監視
+- 通知は「どこを見直すか」にだけ使い、何が起きたかは元フォルダと索引を比べて決める（通知の種類や順番に頼らないため）
+- 見つからない画像の記録は2秒待ってから消す（消して作り直す保存でタグを失わないため）。1枚も残らないときは消さない
+- 外部で編集された画像への書き戻しは、最後の変更から2秒待つ（`Queue::hold`）
+- 前から印のない画像に外部でタグが付いたら、ファイルに従う（「編集で消えた」のではないため）
 
 見え方と操作
 - `タグあり/<タグ>/` と `タグなし/` を平らに見せる。同名は `name (2).jpg` とし、番号は全体で一意にしてDBに保存
@@ -148,7 +158,9 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 - XMP のある JPEG から可逆変換した JXL は、タグを変えると元の JPEG に戻せなくなる（`jbrd` が元の XMP の長さを持つため。ExifTool でも同じ。表示される画像は変わらない）
 - 書き込み待ち・受け取り中の画像は、属性をカーネルに覚えさせない（TTL 0）。後から大きさを捨てる通知では、問い合わせと入れ違って古い大きさで読まれる
 - JXL の生のコードストリームには長さがなく、途中で切れていても検査では分からない
-- `Notifier` だけでは開いたままの Dolphin は更新されない
+- `Notifier` だけでは開いたままの Dolphin は更新されないので、フォルダの日時をマウント越しに変える。アンマウントの前に止める（触っている最中だと失敗するため）
+- 外部での変更は、反映されるまでの約0.2秒、古い大きさのまま読まれる
+- 新しい Ubuntu の `head` などは、閉じるときのエラーを終了コードに出さない。テストで当てにしない
 - `.part` からの改名は、ファイルを開いたまま来る。`flush` は何度も来る。`release` は `cp` の終了を待たせない
 - `xmp_toolkit` は途中で切れたXMLを空のXMPとして受け入れる。`xmp::parse` で先に検査している
 - 画像とタグの番号は inode に使うので使い回さない（DBは `AUTOINCREMENT`）

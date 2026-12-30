@@ -11,7 +11,7 @@ use tracing::{info, warn};
 
 use crate::db::{Db, Loaded, Record};
 use crate::index::{Image, ImageId, Index};
-use crate::queue::Queue;
+use crate::queue::{Queue, SETTLE, is_recent};
 use crate::scan::{Found, scan};
 use crate::upload::{self, Uploads};
 use crate::{Error, FolderId, Node, Result, names, tags};
@@ -53,6 +53,8 @@ pub trait Listener: Send + Sync {
     fn forget_size(&self, nodes: &[Node]);
     /// フォルダのこの名前について、覚えていることを捨てること。FUSE の応答中に呼ばれるので、待たずに戻ること。
     fn changed_name(&self, folder: FolderId, name: &str);
+    /// これらのフォルダの中身が変わった。開いているソフトの表示を更新させること。待たずに戻ること。
+    fn refresh(&self, folders: &[Node]);
 }
 
 /// ロックは「画像ごとのロック（queue）→ DB → 索引」の順に取る。索引を持ったまま、ほかを取らない。
@@ -116,6 +118,7 @@ impl Library {
             .collect();
         report.read_time = lap();
 
+        let mut recent = Vec::new();
         if !(todo.is_empty() && moves.is_empty() && missing.is_empty()) {
             report.removed = missing.len();
             report.moved = moves.len();
@@ -164,7 +167,10 @@ impl Library {
                     None => names.next().unwrap_or_default(),
                 };
                 let waiting = old.is_some_and(|(id, _)| pending.contains(&id));
-                let (record, restore) = decide(t.found, name, old.map(|(_, i)| i), waiting, meta, |tag| {
+                let known = old
+                    .map(|(id, i)| Ok::<_, Error>((i, tx.was_managed(id)?)))
+                    .transpose()?;
+                let (record, restore) = decide(t.found, name, known, waiting, meta, |tag| {
                     let (id, new) = tx.tag(tag)?;
                     if new {
                         tag_rows.push((id, tag.as_str().to_owned(), tag.key()));
@@ -181,6 +187,10 @@ impl Library {
                     tx.queue_write(id)?;
                     pending.insert(id);
                     report.restored += 1;
+                }
+                // 編集ソフトが、まだ書いている途中かもしれない
+                if pending.contains(&id) && is_recent(record.image.mtime) {
+                    recent.push(id);
                 }
                 images.insert(id, record.image);
             }
@@ -213,6 +223,9 @@ impl Library {
             listener: OnceLock::new(),
             uploads: Uploads::default(),
         };
+        for id in recent {
+            library.queue.hold(id, SETTLE);
+        }
         Ok((library, report))
     }
 
@@ -321,11 +334,11 @@ fn assign_names<'a>(paths: impl Iterator<Item = &'a PathBuf>, used: &mut HashSet
 }
 
 /// 読み取った内容とDBの記録から、画像の新しい状態を決める（指示書7章と docs/決定事項.md）。
-/// 2つ目の値が真なら、DBの内容をファイルへ書き戻す必要がある。
-fn decide(
+/// `old` は、前の記録と、そのとき印があったか。2つ目の戻り値が真なら、DBの内容をファイルへ書き戻す必要がある。
+pub(crate) fn decide(
     found: Found,
     name: String,
-    old: Option<&Image>,
+    old: Option<(&Image, bool)>,
     waiting: bool,
     meta: Option<Metadata>,
     mut tag_id: impl FnMut(&tags::TagName) -> Result<i64>,
@@ -343,7 +356,9 @@ fn decide(
     };
     let subjects = meta.as_ref().map(|m| &m.subjects[..]).unwrap_or_default();
     let (usable, others) = tags::split(subjects);
-    if let Some(old) = old.filter(|_| waiting || !managed) {
+    // 前から印がなく、外部でタグが付いただけなら、編集で消えたのではないのでファイルに従う
+    let lost = |had: bool| !managed && (had || subjects.is_empty());
+    if let Some((old, _)) = old.filter(|(_, had)| waiting || lost(*had)) {
         // 書き込み待ちか、編集で印が消えた。タグはDBを正とする。控えの XMP は上書きしない
         image.tags.clone_from(&old.tags);
         image.image_date = old.image_date;

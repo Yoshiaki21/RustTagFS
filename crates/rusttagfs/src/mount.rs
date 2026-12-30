@@ -5,12 +5,14 @@ use std::sync::{Arc, mpsc};
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use tagfs_core::{Library, Writers};
+use tagfs_core::{Library, Watcher, Writers, backup_db};
 use tagfs_fuse::Mounted;
+use tracing::{error, info, warn};
 
+use crate::config::Config;
 use crate::paths;
 
-pub fn run(source: &Path, mount_point: &Path) -> Result<(), String> {
+pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), String> {
     let (source, mount_point) = check(source, mount_point)?;
     let data = paths::data_dir(&source)?;
     fs::create_dir_all(&data).map_err(|e| format!("{} を作れません: {e}", data.display()))?;
@@ -19,11 +21,22 @@ pub fn run(source: &Path, mount_point: &Path) -> Result<(), String> {
 
     // 起動の途中で止められてもよいように、合図は先に受け付ける
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(|e| format!("合図を受け取れません: {e}"))?;
-    let (library, report) =
-        Library::open(&source, &data.join("tagfs.db"), Path::new("exiftool")).map_err(|e| e.to_string())?;
+    let db = data.join("tagfs.db");
+    // 控えが取れなくても使えるので、続ける
+    match backup_db(&db) {
+        Ok(Some(to)) => info!("DBの控えを取りました: {}", to.display()),
+        Ok(None) => {}
+        Err(e) => warn!("DBの控えを取れません: {e}"),
+    }
+    let (library, report) = Library::open(&source, &db, &config.exiftool).map_err(|e| e.to_string())?;
     let library = Arc::new(library);
     let mut mounted = Mounted::new(library.clone(), &mount_point).map_err(|e| format!("マウントできません: {e}"))?;
     let writers = Writers::start(&library);
+    let watcher = Watcher::start(&library)
+        .inspect_err(|e| {
+            error!("元フォルダを監視できません。外部での変更は、次の起動まで反映されません: {e}");
+        })
+        .ok();
     let mut unmounter = mounted.unmounter();
     let waiting = library.clone();
     // 先に終わった方の知らせで終了する。アンマウントした後も、ファイルを開いたままのソフトがある間は
@@ -88,6 +101,9 @@ pub fn run(source: &Path, mount_point: &Path) -> Result<(), String> {
     // 書き込み中のソフトだけは待つ。途中で切ると、そのデータが使えなくなる
     library.wait_uploads();
     library.close_uploads();
+    if let Some(w) = watcher {
+        w.finish();
+    }
     // 合図を使わずにアンマウントされた場合のために、残りを書く
     let left = writers.finish();
     result.map_err(|e| format!("マウントが異常終了しました: {e}"))?;

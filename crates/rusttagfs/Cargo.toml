@@ -13,8 +13,12 @@ workspace = true
 [dependencies]
 blake3.workspace = true
 clap.workspace = true
+jiff.workspace = true
+serde.workspace = true
 tagfs-core.workspace = true
+toml.workspace = true
 tracing.workspace = true
+tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -22,5 +26,6 @@ signal-hook.workspace = true
 tagfs-fuse.workspace = true
 
 [dev-dependencies]
+notify.workspace = true
 tagfs-meta = { workspace = true, features = ["testimg"] }
 tempfile.workspace = true

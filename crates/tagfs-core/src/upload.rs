@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use tagfs_meta::{Format, ImageInfo, TEMP_PREFIX, TagUpdate, body_hash, carry_texts, check, read_metadata};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::db::Record;
@@ -752,6 +752,8 @@ impl Library {
         drop(t);
         if let Some(l) = self.listener() {
             l.changed_name(folder, &name);
+            // 書いた名前と違う名前で現れることがある
+            l.refresh(&[Node::Folder(folder)]);
         }
     }
 
@@ -774,7 +776,7 @@ impl Library {
         if let Some(id) = self.duplicate(&u.path, &meta.info)?
             && self.retag(id, folder, self.was_read(process, id))?
         {
-            info!("{name} は既にある画像と同じなので、1枚にまとめました");
+            info!(target: "duplicate", "{name} は既にある画像と同じなので、1枚にまとめました");
             self.discard_same(u);
             return Ok((id, false));
         }
@@ -828,6 +830,7 @@ impl Library {
                 return Err(e.into());
             }
         };
+        debug!(target: "operation", "取り込みました: {}", record.image.path.display());
         self.index_mut().put(id, record.image);
         self.queue.push([id]);
         Ok((id, true))
@@ -916,7 +919,7 @@ impl Library {
             return Err(e.into());
         }
         self.index_mut().put(id, record.image);
-        info!("{} を上書きしました。前の画像: {}", path.display(), trash.display());
+        info!(target: "operation", "{} を上書きしました。前の画像: {}", path.display(), trash.display());
         let mut nodes = nodes;
         if !nodes.contains(&Node::Image(folder, id)) {
             nodes.push(Node::Image(folder, id));

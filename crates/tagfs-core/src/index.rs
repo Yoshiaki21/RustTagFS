@@ -127,6 +127,11 @@ impl Index {
         self.names.get(name).copied()
     }
 
+    /// 画像の一覧（順不同）。
+    pub fn images(&self) -> impl Iterator<Item = (ImageId, &Image)> {
+        self.images.iter().map(|(id, i)| (*id, i))
+    }
+
     pub fn image_count(&self) -> usize {
         self.images.len()
     }
