@@ -395,7 +395,8 @@ fn 上書き保存() {
     let good = fs::read(e.src("a.png")).unwrap();
     let mut f = File::create(e.mnt("タグあり/A/a.png")).unwrap();
     f.write_all(b"broken").unwrap();
-    assert!(!sh(&e, "head -c 100 A/a.png > B/half.png"));
+    // 閉じるときのエラーを知らせない head もあるので、終了コードは見ない
+    let _ = sh(&e, "head -c 100 A/a.png > B/half.png");
     drop(f);
     until("failed へ移る", || failed(&e).len() == 2);
     until("元の中身に戻る", || {
