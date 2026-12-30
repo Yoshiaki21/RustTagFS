@@ -236,17 +236,24 @@ impl Library {
     fn trash(&self, node: Node) -> Result<()> {
         let (_, id, _) = self.image_at(node)?;
         let _lock = self.queue.lock(id);
+        // 待っている間にタグが付いた画像は消さない
+        self.move_to_trash(id, Image::is_untagged).map(|_| ())
+    }
+
+    /// 画像を `.trash/` へ移し、置き場所を返す。`allowed` が偽なら何もしない。画像を占有した状態で呼ぶこと。
+    pub(crate) fn move_to_trash(&self, id: ImageId, allowed: impl Fn(&Image) -> bool) -> Result<PathBuf> {
         if !self.queue.is_open(id)
             && let Err(e) = self.write_now(id)
         {
             warn!("画像 {id} は、最新のタグを書けないまま {TRASH_DIR} へ移します: {e}");
         }
         let mut db = self.db();
-        let (_, _, image) = self.image_at(node)?;
-        // 待っている間にタグが付いた画像は消さない
-        if !image.is_untagged() {
-            return Err(OpError::NotFound);
-        }
+        let image = self
+            .index()
+            .image(id)
+            .filter(|i| allowed(i))
+            .cloned()
+            .ok_or(OpError::NotFound)?;
         let to = self.trash_path(&image.path)?;
         let from = self.root().join(&image.path);
         fs::rename(&from, &to)?;
@@ -262,7 +269,7 @@ impl Library {
         self.queue.forget(id);
         self.index_mut().remove(id);
         info!(target: "operation", "{} を {} へ移しました", image.path.display(), to.display());
-        Ok(())
+        Ok(to)
     }
 
     /// `.trash/` の中の、まだ使われていない置き場所。

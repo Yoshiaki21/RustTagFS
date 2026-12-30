@@ -9,3 +9,25 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# テスト画像の生成
+testimg = []
+
+[dependencies]
+image.workspace = true
+jxl-oxide.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tagfs-meta = { workspace = true, features = ["testimg"] }
+tempfile.workspace = true
+
+[[example]]
+name = "similar_bench"
+required-features = ["testimg"]
+
+[[test]]
+name = "judge"
+required-features = ["testimg"]

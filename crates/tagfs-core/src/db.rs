@@ -15,9 +15,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tagfs_meta::{Format, ImageInfo};
 
 use crate::index::{Image, ImageId, TagId};
+use crate::similar::{Compared, Known, Looks, hash_bytes, hash_from};
 use crate::{Error, Result, TagName};
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 -- 番号は inode に使うので、消した画像やタグの番号を使い回さない（AUTOINCREMENT）
@@ -51,6 +52,25 @@ CREATE TABLE other_tags (
 CREATE TABLE image_xmp (image_id INTEGER PRIMARY KEY REFERENCES images (id) ON DELETE CASCADE, data BLOB NOT NULL);
 -- ファイルへの書き込み待ち
 CREATE TABLE pending_writes (image_id INTEGER PRIMARY KEY REFERENCES images (id) ON DELETE CASCADE);
+";
+
+/// 似た画像の判定の記録（版2で追加）
+const SIMILAR: &str = "
+-- 展開して調べた結果。中身が変わったら消す。hash が NULL なら、比べられない画像
+CREATE TABLE looks (
+    image_id INTEGER PRIMARY KEY REFERENCES images (id) ON DELETE CASCADE,
+    width INTEGER, height INTEGER, hash BLOB, lossless INTEGER
+);
+-- 画素で比べた結果。a < b
+CREATE TABLE compared (
+    a INTEGER NOT NULL REFERENCES looks (image_id) ON DELETE CASCADE,
+    b INTEGER NOT NULL REFERENCES looks (image_id) ON DELETE CASCADE,
+    max REAL NOT NULL, shift REAL NOT NULL, mean REAL NOT NULL,
+    PRIMARY KEY (a, b)
+) WITHOUT ROWID;
+CREATE INDEX compared_b ON compared (b);
+-- 「全部残す」と決めた組。画像本体のハッシュで、a <= b
+CREATE TABLE decided (a BLOB NOT NULL, b BLOB NOT NULL, PRIMARY KEY (a, b)) WITHOUT ROWID;
 ";
 
 /// DBに書く画像1枚分。
@@ -134,9 +154,12 @@ impl Db {
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         match version {
             VERSION => {}
-            0 => {
+            0 | 1 => {
                 let tx = conn.transaction()?;
-                tx.execute_batch(SCHEMA)?;
+                if version == 0 {
+                    tx.execute_batch(SCHEMA)?;
+                }
+                tx.execute_batch(SIMILAR)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
                 tx.commit()?;
             }
@@ -252,6 +275,62 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) fn hash(&self, id: ImageId) -> Result<Option<[u8; 32]>> {
+        let mut q = self.conn.prepare_cached("SELECT body_hash FROM images WHERE id = ?1")?;
+        Ok(q.query_row([id], |r| r.get(0)).optional()?.flatten())
+    }
+
+    pub(crate) fn similar_known(&self) -> Result<Known> {
+        let mut out = Known::default();
+        let mut q = self
+            .conn
+            .prepare("SELECT image_id, width, height, hash, lossless FROM looks")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let looks = match r.get::<_, Option<Vec<u8>>>(3)? {
+                None => None,
+                Some(h) => Some(Looks {
+                    width: r.get(1)?,
+                    height: r.get(2)?,
+                    hash: hash_from(&h)?,
+                    lossless: r.get(4)?,
+                }),
+            };
+            out.looks.insert(r.get(0)?, looks);
+        }
+        let mut q = self.conn.prepare("SELECT a, b, max, shift, mean FROM compared")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let c = Compared {
+                max: r.get(2)?,
+                shift: r.get(3)?,
+                mean: r.get(4)?,
+            };
+            out.pairs.insert((r.get(0)?, r.get(1)?), c);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn is_compared(&self, (a, b): (ImageId, ImageId)) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM compared WHERE a = ?1 AND b = ?2")?
+            .exists([a, b])?)
+    }
+
+    pub(crate) fn decided(&self) -> Result<HashSet<([u8; 32], [u8; 32])>> {
+        let mut q = self.conn.prepare("SELECT a, b FROM decided")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn decide(&self, a: [u8; 32], b: [u8; 32]) -> Result<()> {
+        self.conn
+            .prepare_cached("INSERT OR IGNORE INTO decided VALUES (?1, ?2)")?
+            .execute([a, b])?;
+        Ok(())
+    }
+
     /// この表示名が使われているか。今回見せていない画像も数える。
     pub(crate) fn has_name(&self, name: &str) -> Result<bool> {
         Ok(self
@@ -318,17 +397,16 @@ impl Tx<'_> {
             r.info.map(|x| x.height),
             r.info.map(|x| x.body_len),
         ])?;
+        if let Some(id) = id {
+            self.forget_looks(id)?;
+        }
         let id = id.unwrap_or_else(|| self.0.last_insert_rowid());
         self.set_tags(id, &i.tags)?;
         if let Some(others) = &r.other_tags {
             self.0
                 .prepare_cached("DELETE FROM other_tags WHERE image_id = ?1")?
                 .execute([id])?;
-            for v in others {
-                self.0
-                    .prepare_cached("INSERT OR IGNORE INTO other_tags VALUES (?1, ?2)")?
-                    .execute(params![id, v])?;
-            }
+            self.add_other_tags(id, others)?;
         }
         if let Some(xmp) = &r.xmp {
             self.set_xmp(id, xmp)?;
@@ -362,7 +440,53 @@ impl Tx<'_> {
             i.body_len,
             w.body_changed
         ])?;
+        if w.body_changed {
+            self.forget_looks(id)?;
+        }
         w.xmp.map_or(Ok(()), |x| self.set_xmp(id, x))
+    }
+
+    /// 中身が変わったので、似た画像の判定をやり直させる。
+    fn forget_looks(&self, id: ImageId) -> Result<()> {
+        self.0
+            .prepare_cached("DELETE FROM looks WHERE image_id = ?1")?
+            .execute([id])?;
+        Ok(())
+    }
+
+    pub fn put_looks(&self, id: ImageId, image: &Image, looks: Option<&Looks>) -> Result<()> {
+        let mut q = self.0.prepare_cached(
+            "INSERT OR REPLACE INTO looks SELECT id, ?4, ?5, ?6, ?7 FROM images WHERE id = ?1 AND size = ?2 AND mtime = ?3",
+        )?;
+        q.execute(params![
+            id,
+            image.size,
+            image.mtime,
+            looks.map(|l| l.width),
+            looks.map(|l| l.height),
+            looks.map(|l| hash_bytes(&l.hash)),
+            looks.map(|l| l.lossless),
+        ])?;
+        Ok(())
+    }
+
+    /// 比べている間にどちらかの画像が変わっていたら、記録しない。
+    pub fn put_compared(&self, (a, b): (ImageId, ImageId), c: &Compared) -> Result<()> {
+        let mut q = self.0.prepare_cached(
+            "INSERT OR REPLACE INTO compared SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE 2 = (SELECT count(*) FROM looks WHERE image_id IN (?1, ?2))",
+        )?;
+        q.execute(params![a, b, c.max, c.shift, c.mean])?;
+        Ok(())
+    }
+
+    pub fn add_other_tags(&self, id: ImageId, tags: &[String]) -> Result<()> {
+        for v in tags {
+            self.0
+                .prepare_cached("INSERT OR IGNORE INTO other_tags VALUES (?1, ?2)")?
+                .execute(params![id, v])?;
+        }
+        Ok(())
     }
 
     /// タグ・日付・名前・場所を変え、ファイルへの書き込み待ちにする（`write` が真のとき）。

@@ -67,7 +67,10 @@
 | テスト画像の生成（feature `testimg`） | `crates/tagfs-meta/src/testimg.rs` |
 | 起動時間の計測 | `crates/tagfs-core/examples/scan_bench.rs` |
 | 移行（計画・実行・検証） / 画面・対応表・CSV | `crates/tagfs-core/src/migrate.rs`、`crates/rusttagfs/src/migrate.rs` |
-| 似た画像の判定 | `crates/tagfs-similar/` |
+| 似た画像の判定（pHash・画素の比較） / 展開 / 境目を測る道具 | `crates/tagfs-similar/src/{lib,decode}.rs`、`crates/tagfs-similar/examples/measure.rs` |
+| 似た画像の記録と整理（1枚残す・両方残す） | `crates/tagfs-core/src/similar.rs` |
+| `similar` コマンドの流れ / 確認画面のサーバー / 画面 | `crates/rusttagfs/src/similar/{mod,web}.rs`、`crates/rusttagfs/src/similar/{page.html,app.js,style.css}` |
+| 似た画像の境目の決め方と実測 | `docs/似た画像の調査.md` |
 | 仮想フォルダの見え方（一覧・検索・属性） | `crates/tagfs-core/src/view.rs` |
 | FUSE の呼び出しの受け口（引数とエラーの変換だけ）、カーネルへの通知 / マウントの設定 | `crates/tagfs-fuse/src/{fs,lib}.rs` |
 | 開いたままの Dolphin の表示を更新させる | `crates/tagfs-fuse/src/refresh.rs` |
@@ -76,7 +79,7 @@
 | コマンド、二重起動の防止、終了の合図 / DB・設定・ログの置き場所 | `crates/rusttagfs/src/{mount,paths}.rs` |
 | 設定の項目 / 見本 / 書くログの選び方 | `crates/rusttagfs/src/config.rs`、`docs/config.toml`、`crates/rusttagfs/src/log.rs` |
 | systemd ユーザーサービスの例 / 使い方と実測値 | `docs/rusttagfs.service`、`README.md` |
-| 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 監視と設定 / 移行 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,watch,migrate,common/mod}.rs` |
+| 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 監視と設定 / 移行 / 似た画像 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,watch,migrate,similar,common/mod}.rs` |
 | 一覧 / タグ操作と取り込み / 移行の速度の計測 | `tools/bench/{list.sh,ops.py,migrate.sh}` |
 | Dolphin での手動確認の手順 | `docs/手動確認.md` |
 | 隔離したKDE環境で Dolphin を自動操作する | `tools/investigate/` |
@@ -91,6 +94,7 @@
 - コメント・コミットメッセージ・画面表示は日本語
 
 構成
+- 展開と画素の処理は `tagfs-similar` だけに置く（`tagfs-core` は画像を展開しない）
 - `tagfs-core` は `fuser` / `winfsp` の型を公開APIに出さない。core・meta は Windows 向けにもコンパイルできる状態を保つ
 
 画像を失わないための規則
@@ -137,7 +141,11 @@
 - 対応表を作った回の `--apply` は断る（対応表を見ないまま実行しないため）。対応表の指定は、そのフォルダに直接入っている画像だけに効く
 - 途中の印（`.rusttagfs/migrating`、中身は計画の指紋）がある間はマウントせず、計画が変わっていたら再開しない（違う計画の画像が混ざるため）
 - 読めない画像は `.rusttagfs/unreadable/` へそのまま写す。検証は計画に頼らず、両方のファイルを読み直して比べる
-- `similar` は pHash → 画素の区画ごとの差（最大値）で判定する。自動では1枚も整理しない
+- `similar` は pHash → 区画ごとの差（16画素）と色の偏り（8画素、符号付き）の最大値で判定する。差だけでは、JPEG の劣化と淡い差分を分けられないため。自動では1枚も整理しない
+- `similar` はマウント中は動かさない（DBと索引を2つのプロセスで持たないため）
+- 1枚を残す操作は、比べた後で両方とも変わっていないこと、残す側のファイルにタグが書けたことを確かめてから `.trash/` へ移す
+- 判定の記録は画像の番号で持ち、中身が変わると消える。「全部残す」は画像本体のハッシュで覚える（改名やタグの変更で消えないため）
+- 確認画面は 127.0.0.1 だけで待ち受け、URLのトークンと Host の両方を確かめる
 
 ### 5. よく使うコマンド
 
@@ -148,6 +156,8 @@ cargo clippy --workspace --all-targets --all-features
 cargo test --workspace --all-features   # exiftool・cjxl・convert が必要
 cargo run --release --example scan_bench -- <空のフォルダ> [枚数]
 cargo build --release -p rusttagfs && cargo build --release -p tagfs-core --example scan_bench && tools/bench/ops.py <存在しないフォルダ>
+cargo run --release -p rusttagfs -- similar --scan-only <元フォルダ>
+cargo run --release -p tagfs-similar --features testimg --example similar_bench -- <空のフォルダ> [枚数]
 cargo build --examples && tools/investigate/dolphin.sh <作業フォルダ> <シナリオ>
 cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <シナリオ>   # 実物で確かめる
 ```

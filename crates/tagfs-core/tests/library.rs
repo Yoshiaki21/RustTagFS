@@ -293,3 +293,19 @@ fn 日本語と絵文字と結合文字を扱う() {
     assert_eq!(tagged(&lib, "が🌊"), ["か\u{3099}🌊.png"], "ファイル名は変えない");
     assert_eq!(e.open().1.read, 0);
 }
+
+#[test]
+fn 前の版のDBを引き継ぐ() {
+    let e = Env::new();
+    e.write("a.png", &image(1, &["海"], true));
+    drop(e.open());
+    // 版1には、似た画像の表がなかった
+    let conn = rusqlite::Connection::open(e.db()).unwrap();
+    conn.execute_batch("DROP TABLE compared; DROP TABLE looks; DROP TABLE decided; PRAGMA user_version = 1")
+        .unwrap();
+    drop(conn);
+    let (lib, report) = e.open();
+    assert_eq!((report.images, report.read), (1, 0));
+    assert!(lib.index().tag("海").is_some());
+    assert!(lib.similar_known().unwrap().looks.is_empty());
+}

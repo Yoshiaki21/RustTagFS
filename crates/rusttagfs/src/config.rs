@@ -7,12 +7,25 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 /// 書かれていない項目は初期値になる。
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// ExifTool の場所
     pub exiftool: PathBuf,
     pub log: Log,
+    pub similar: Similar,
+}
+
+/// 似た画像の判定の境目。
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Similar {
+    /// 似ているとみなす、知覚ハッシュの違いの上限（0〜256）
+    pub candidate: u32,
+    /// 同じ画像とみなす、区画の差の上限（0〜255）
+    pub max: f32,
+    /// 同じ画像とみなす、区画の色の偏りの上限（0〜255）
+    pub shift: f32,
 }
 
 /// ログファイルに書くもの。
@@ -34,6 +47,17 @@ impl Default for Config {
         Self {
             exiftool: "exiftool".into(),
             log: Log::default(),
+            similar: Similar::default(),
+        }
+    }
+}
+
+impl Default for Similar {
+    fn default() -> Self {
+        Self {
+            candidate: 32,
+            max: 13.0,
+            shift: 7.0,
         }
     }
 }

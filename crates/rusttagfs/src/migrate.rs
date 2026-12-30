@@ -3,9 +3,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, IsTerminal, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Deserialize;
 use tagfs_core::migrate::{self, FolderPlan, Map, Mixed, Plan, Rule};
@@ -14,6 +13,7 @@ use tracing::info;
 
 use crate::config::Config;
 use crate::mount::{lock, say};
+use crate::progress::progress;
 
 const MAP: &str = "対応表.toml";
 /// 画面に出す行数の上限。残りはCSVで見る
@@ -163,19 +163,6 @@ fn absolute(path: &Path) -> Result<PathBuf, String> {
         .canonicalize()
         .map_err(|e| format!("{} を開けません: {e}", parent.display()))?;
     Ok(parent.join(name))
-}
-
-/// 進み具合を1%ごとに表示する。
-fn progress(what: &'static str) -> impl Fn(usize, usize) + Sync {
-    let shown = AtomicUsize::new(0);
-    let screen = io::stderr().is_terminal();
-    move |done, all| {
-        let percent = done * 100 / all.max(1);
-        if screen && (shown.fetch_max(percent, Ordering::Relaxed) < percent || done == all) {
-            let end = if done == all { "\n" } else { "" };
-            let _ = write!(io::stderr(), "\r{what}: {done}/{all}{end}");
-        }
-    }
 }
 
 fn line(text: &str) {

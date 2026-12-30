@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>似た画像の整理</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>似た画像の整理</h1>
+  <nav>
+    <button id="tab-same">同じ画像 <b id="count-same"></b></button>
+    <button id="tab-check">要確認（差分の可能性） <b id="count-check"></b></button>
+  </nav>
+  <button id="quit">終了</button>
+</header>
+<p id="note"></p>
+<main id="pairs"></main>
+<footer>
+  <button id="prev">前のページ</button>
+  <span id="page"></span>
+  <button id="next">次のページ</button>
+  <button id="all" class="danger"></button>
+</footer>
+<p id="message" role="status"></p>
+<div id="viewer" hidden>
+  <div id="stage"><div id="sheet"><img id="full" alt=""><img id="overlay" alt="" hidden></div></div>
+  <div id="bar">
+    <button id="swap">もう1枚を見る（Space）</button>
+    <label><input type="checkbox" id="mark"> 差がある場所を塗る（D）</label>
+    <span id="caption"></span>
+    <span class="hint">ホイールで拡大、ドラッグで移動</span>
+    <button id="close">閉じる（Esc）</button>
+  </div>
+</div>
+</body>
+</html>

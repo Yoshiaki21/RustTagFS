@@ -23,11 +23,18 @@ tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+axum.workspace = true
 libc.workspace = true
 signal-hook.workspace = true
 tagfs-fuse.workspace = true
+tagfs-similar.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+rayon.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 notify.workspace = true
 tagfs-meta = { workspace = true, features = ["testimg"] }
 tempfile.workspace = true
+tagfs-similar = { workspace = true, features = ["testimg"] }

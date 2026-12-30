@@ -10,6 +10,10 @@ mod migrate;
 mod mount;
 #[cfg(target_os = "linux")]
 mod paths;
+#[cfg(target_os = "linux")]
+mod progress;
+#[cfg(target_os = "linux")]
+mod similar;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -54,6 +58,17 @@ enum Command {
         #[arg(long)]
         work: Option<PathBuf>,
     },
+    /// 似た画像を探し、ブラウザで確かめながら整理する（マウント中は使えない）
+    Similar {
+        /// 画像が入っている元フォルダ
+        source: PathBuf,
+        /// 判定だけを行い、組の数を表示して終わる
+        #[arg(long)]
+        scan_only: bool,
+        /// ブラウザを自動で開かない
+        #[arg(long)]
+        no_browser: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -82,6 +97,11 @@ fn run(args: Args) -> Result<ExitCode, String> {
             apply,
             work,
         } => migrate::run(&current, &source, work.as_deref(), apply, &config),
+        Command::Similar {
+            source,
+            scan_only,
+            no_browser,
+        } => similar::run(&source, scan_only, !no_browser, &config),
     };
     // 端末とログファイルの両方に残す
     Ok(result.map_or_else(
