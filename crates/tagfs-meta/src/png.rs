@@ -14,10 +14,12 @@ impl Container for Png {
         let mut size = None;
         // 本体は IHDR・PLTE・tRNS・IDAT。IDAT の分割の仕方に左右されないよう、区切りは種類の変わり目だけに入れる
         let mut head = Vec::new();
-        let mut data = vec![Part::Mark(b"IDAT".to_vec())];
+        let mut data = vec![Part::Bytes(b"IDAT".to_vec())];
         let mut animated = false;
         let mut xmp = Vec::new();
         let mut xmp_kind = XmpKind::None;
+        // XMP がなければ IHDR の直後に入れる
+        let mut xmp_at = 0..0;
         loop {
             let header: [u8; 8] = src.array(at)?;
             let len = u64::from(u32::from_be_bytes([header[0], header[1], header[2], header[3]]));
@@ -36,14 +38,15 @@ impl Container for Png {
                         return Err(MetaError::Broken("PNGのIHDRが不正です"));
                     }
                     size = Some((src.u32(body)?, src.u32(body + 4)?));
-                    head.push(Part::Mark(b"IHDR".to_vec()));
+                    head.push(Part::Bytes(b"IHDR".to_vec()));
                     head.push(Part::Range { offset: body, len });
+                    xmp_at = next..next;
                 }
                 // tRNS は透明色。これだけが違う画像を同じとみなさないよう、本体に含める
                 b"PLTE" | b"tRNS" => {
                     let mut mark = kind.to_vec();
                     mark.extend_from_slice(&len.to_be_bytes());
-                    head.push(Part::Mark(mark));
+                    head.push(Part::Bytes(mark));
                     head.push(Part::Range { offset: body, len });
                 }
                 b"IDAT" => data.push(Part::Range { offset: body, len }),
@@ -60,6 +63,7 @@ impl Container for Png {
                         };
                         if xmp.is_empty() {
                             xmp.push(packet);
+                            xmp_at = at..next;
                         }
                     }
                 }
@@ -80,7 +84,13 @@ impl Container for Png {
             comparable: !animated,
             xmp,
             xmp_kind,
+            xmp_at,
         })
+    }
+
+    fn wrap(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        // 圧縮なし、言語と訳は空
+        chunk(b"iTXt", &[XMP_KEYWORD, &[0; 4], packet].concat())
     }
 }
 
@@ -100,4 +110,15 @@ fn itxt_text(chunk: &[u8]) -> Result<(Vec<u8>, bool)> {
         0 => Ok((text.to_vec(), false)),
         _ => Ok((read_limited(ZlibDecoder::new(text))?, true)),
     }
+}
+
+fn chunk(kind: &[u8; 4], data: &[u8]) -> Result<Vec<u8>> {
+    let len = i32::try_from(data.len()).map_err(|_| MetaError::Unsupported("XMPが大きすぎます"))?;
+    let mut out = len.to_be_bytes().to_vec();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc = flate2::Crc::new();
+    crc.update(&out[4..]);
+    out.extend_from_slice(&crc.sum().to_be_bytes());
+    Ok(out)
 }

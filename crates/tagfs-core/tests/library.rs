@@ -34,7 +34,7 @@ impl Env {
     }
 
     fn open(&self) -> (Library, StartReport) {
-        Library::open(&self.path(""), &self.db()).unwrap()
+        Library::open(&self.path(""), &self.db(), Path::new("exiftool")).unwrap()
     }
 
     fn sql(&self, sql: &str) -> Vec<String> {
@@ -253,11 +253,11 @@ fn 元フォルダが空ならDBの記録を消さずに止まる() {
     e.open();
     fs::remove_file(e.path("a.png")).unwrap();
     assert!(matches!(
-        Library::open(&e.path(""), &e.db()),
+        Library::open(&e.path(""), &e.db(), Path::new("exiftool")),
         Err(Error::SourceEmpty(1))
     ));
     assert_eq!(e.sql("SELECT name FROM images"), ["a.png"]);
-    assert!(Library::open(&e.path("missing"), &e.db()).is_err());
+    assert!(Library::open(&e.path("missing"), &e.db(), Path::new("exiftool")).is_err());
 }
 
 #[cfg(unix)]
@@ -276,7 +276,7 @@ fn 読めないフォルダの画像の記録は消さない() {
     }
     // 見えない画像と同じ名前の画像が増えても、名前は重ならない
     e.write("b.png", &image(3, &["川"], true));
-    let result = Library::open(&e.path(""), &e.db());
+    let result = Library::open(&e.path(""), &e.db(), Path::new("exiftool"));
     set(0o755);
     let (lib, r) = result.unwrap();
     assert_eq!((r.scan_errors, r.removed, r.images), (1, 0, 2));

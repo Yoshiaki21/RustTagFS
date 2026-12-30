@@ -1,0 +1,118 @@
+//! マウントするテストの共通部分。
+#![allow(dead_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+pub struct Env {
+    pub dir: tempfile::TempDir,
+    pub child: Option<Child>,
+}
+
+impl Env {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["src", "mnt", "data"] {
+            fs::create_dir(dir.path().join(d)).unwrap();
+        }
+        Self { dir, child: None }
+    }
+
+    pub fn src(&self, name: &str) -> PathBuf {
+        self.dir.path().join("src").join(name)
+    }
+
+    pub fn mnt(&self, name: &str) -> PathBuf {
+        self.dir.path().join("mnt").join(name)
+    }
+
+    pub fn write(&self, name: &str, data: &[u8]) {
+        fs::create_dir_all(self.src(name).parent().unwrap()).unwrap();
+        fs::write(self.src(name), data).unwrap();
+    }
+
+    fn command(&self, source: &Path, mount: &Path) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_rusttagfs"));
+        c.arg("mount")
+            .arg(source)
+            .arg(mount)
+            .env("XDG_DATA_HOME", self.dir.path().join("data"));
+        c
+    }
+
+    pub fn mount(&mut self) {
+        let mut child = self
+            .command(&self.src(""), &self.mnt(""))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        self.child = Some(child);
+        assert!(line.starts_with("マウントしました"), "{line:?}");
+    }
+
+    /// 合図を送り、正常に終わることを確かめる。
+    pub fn stop(&mut self, signal: &str) {
+        let mut child = self.child.take().unwrap();
+        assert!(
+            Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status}");
+        assert_eq!(
+            fs::read_dir(self.mnt("")).unwrap().count(),
+            0,
+            "アンマウントされていない"
+        );
+    }
+
+    /// 異常終了させる。書きかけのものは残る。
+    pub fn kill(&mut self) {
+        let mut child = self.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // 自動でアンマウントされるのを待たずに外す。既に外れていれば失敗するが、問題ない
+        let _ = Command::new("fusermount3")
+            .args(["-u", "-q", "-z"])
+            .arg(self.mnt(""))
+            .status();
+    }
+
+    pub fn fails(&self, source: &Path, mount: &Path) -> String {
+        let out = self.command(source, mount).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // テストが途中で失敗した場合の後始末。異常終了でもマウントは自動で外れる
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = Command::new("fusermount3")
+                .args(["-u", "-q", "-z"])
+                .arg(self.mnt(""))
+                .status();
+        }
+    }
+}
+
+pub fn names(path: &Path) -> Vec<String> {
+    let mut v: Vec<_> = fs::read_dir(path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}

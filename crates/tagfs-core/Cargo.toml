@@ -12,12 +12,14 @@ workspace = true
 
 [dependencies]
 flate2.workspace = true
+jiff.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true
 tagfs-meta.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 unicode-normalization.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 libc.workspace = true

@@ -14,11 +14,10 @@ workspace = true
 blake3.workspace = true
 brotli-decompressor.workspace = true
 flate2.workspace = true
-thiserror.workspace = true
-xmp_toolkit.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+xmp_toolkit.workspace = true
 
 [features]
 # テスト画像の生成。ほかのクレートのテストと計測からも使う
@@ -26,4 +25,8 @@ testimg = []
 
 [[test]]
 name = "tools"
+required-features = ["testimg"]
+
+[[test]]
+name = "write"
 required-features = ["testimg"]

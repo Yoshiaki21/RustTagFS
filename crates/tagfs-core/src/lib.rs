@@ -4,13 +4,17 @@ mod db;
 mod index;
 mod library;
 mod names;
+mod ops;
+mod queue;
 mod scan;
 mod tags;
 mod view;
 
 pub use db::Db;
 pub use index::{Folder, Image, ImageId, Index, TagId};
-pub use library::{Library, StartReport};
+pub use library::{Library, Listener, StartReport};
+pub use ops::{ImageFile, OpError};
+pub use queue::Writers;
 pub use scan::is_target;
 pub use tags::{TagError, TagName};
 pub use view::{Attr, Entry, FolderId, Node, TAGGED, UNTAGGED};

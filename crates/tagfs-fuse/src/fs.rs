@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs::File;
 use std::io;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::*;
-use tagfs_core::{Attr, Entry, Index, Library, Node};
+use tagfs_core::{Attr, Entry, FolderId, ImageFile, ImageId, Index, Library, Listener, Node, OpError};
 use tracing::{debug, error, warn};
 
 use crate::ino::{decode, encode};
@@ -55,7 +55,7 @@ impl<T> Handles<T> {
 
 pub(crate) struct TagFs {
     library: Arc<Library>,
-    files: Handles<File>,
+    files: Handles<ImageFile>,
     /// 開いた時点の一覧。読んでいる途中で中身が変わっても、抜けや重なりが出ないようにする
     folders: Handles<Vec<Entry>>,
     started: SystemTime,
@@ -79,7 +79,7 @@ impl TagFs {
 
     fn attr(&self, index: &Index, node: Node) -> Option<FileAttr> {
         let (kind, perm, nlink, size, time) = match index.attr(node)? {
-            Attr::Folder => (FileType::Directory, 0o755, 2, 0, self.started),
+            Attr::Folder { changed } => (FileType::Directory, 0o755, 2, 0, changed.unwrap_or(self.started)),
             Attr::Image { size, mtime } => (FileType::RegularFile, 0o644, 1, size, system_time(mtime)),
         };
         Some(FileAttr {
@@ -100,32 +100,89 @@ impl TagFs {
             flags: 0,
         })
     }
+}
 
-    /// 実体を開く。2つ目の値は、索引を作ったときから変わっていないか。
-    fn open_image(&self, node: Node) -> Result<(File, bool), Errno> {
-        let Node::Image(_, id) = node else {
-            return Err(Errno::EISDIR);
-        };
-        // 索引のロックを放してからファイルに触る
-        let (path, size, mtime) = {
-            let index = self.library.index();
-            index.attr(node).ok_or(Errno::ENOENT)?;
-            let image = index.image(id).ok_or(Errno::ENOENT)?;
-            (self.library.root().join(&image.path), image.size, image.mtime)
-        };
-        let open = || {
-            let file = File::open(&path)?;
-            let m = file.metadata()?;
-            Ok((
-                file,
-                m.len() == size && m.mtime() * 1_000_000_000 + m.mtime_nsec() == mtime,
-            ))
-        };
-        open().map_err(|e: io::Error| {
-            error!("{} を開けません: {e}", path.display());
-            e.into()
-        })
+fn target(parent: INodeNo, name: &OsStr) -> Result<(Node, &str), Errno> {
+    Ok((
+        decode(parent).ok_or(Errno::ENOENT)?,
+        name.to_str().ok_or(Errno::EINVAL)?,
+    ))
+}
+
+fn done(reply: ReplyEmpty, result: Result<(), Errno>) {
+    match result {
+        Ok(()) => reply.ok(),
+        Err(e) => reply.error(e),
     }
+}
+
+fn errno(what: &str, e: OpError) -> Errno {
+    let code = match &e {
+        OpError::NotFound => Errno::ENOENT,
+        OpError::Exists => Errno::EEXIST,
+        OpError::Denied => Errno::EPERM,
+        OpError::NotFolder => Errno::ENOTDIR,
+        OpError::BadTag(_) => Errno::EINVAL,
+        OpError::Io(e) => e.raw_os_error().map_or(Errno::EIO, Errno::from_i32),
+        OpError::Other(_) => Errno::EIO,
+    };
+    match e {
+        OpError::Io(_) | OpError::Other(_) => error!("{what}に失敗しました: {e}"),
+        _ => debug!("{what}を断りました: {e}"),
+    }
+    code
+}
+
+/// 変更をカーネルへ伝える。
+pub(crate) struct Kernel {
+    notifier: Notifier,
+    names: Mutex<Sender<(INodeNo, String)>>,
+}
+
+impl Kernel {
+    pub fn new(notifier: Notifier) -> Self {
+        // カーネルは、応答を待っている間フォルダをロックしている。応答する側で伝えると互いに待ち続けるため、別のスレッドで送る
+        let (names, receive) = channel::<(INodeNo, String)>();
+        let sender = notifier.clone();
+        std::thread::spawn(move || {
+            for (parent, name) in receive {
+                sent(sender.inval_entry(parent, name.as_ref()));
+            }
+        });
+        Self {
+            notifier,
+            names: Mutex::new(names),
+        }
+    }
+}
+
+impl Listener for Kernel {
+    fn rewritten(&self, id: ImageId, folders: &[FolderId]) {
+        for ino in folders.iter().filter_map(|f| encode(Node::Image(*f, id))) {
+            sent(self.notifier.inval_inode(ino, 0, 0));
+        }
+    }
+
+    fn changed_name(&self, folder: FolderId, name: &str) {
+        if let Some(parent) = encode(Node::Folder(folder)) {
+            let names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = names.send((parent, name.to_owned()));
+        }
+    }
+}
+
+fn sent(result: io::Result<()>) {
+    // カーネルが覚えていなければ ENOENT になるが、問題ない
+    if let Err(e) = result
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        debug!("変更をカーネルへ伝えられません: {e}");
+    }
+}
+
+fn nanos(time: SystemTime) -> i64 {
+    let to = |d: Duration| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
+    time.duration_since(UNIX_EPOCH).map_or_else(|e| -to(e.duration()), to)
 }
 
 fn system_time(nanos: i64) -> SystemTime {
@@ -164,15 +221,129 @@ impl Filesystem for TagFs {
         }
     }
 
+    fn setattr(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        changes: SetAttr,
+        _fh: Option<FileHandle>,
+        _kill: bool,
+        reply: ReplyAttr,
+    ) {
+        let Some(node) = decode(ino) else {
+            return reply.error(Errno::ENOENT);
+        };
+        if changes.size.is_some() {
+            return reply.error(Errno::EPERM);
+        }
+        // 権限や所有者は持っていない。断ると cp や Dolphin がエラーを出すので、受け付けて何もしない
+        let result = match changes.mtime {
+            Some(t) if matches!(node, Node::Image(..)) => self.library.set_time(
+                node,
+                nanos(match t {
+                    TimeOrNow::SpecificTime(t) => t,
+                    TimeOrNow::Now => SystemTime::now(),
+                }),
+            ),
+            _ => Ok(()),
+        };
+        match result.map_err(|e| errno("日時の変更", e)) {
+            Ok(()) => self.getattr(_req, ino, None, reply),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn mkdir(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        _mode: Mode,
+        _umask: Mode,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
+        reply: ReplyEntry,
+    ) {
+        let result = target(parent, name).and_then(|(p, n)| {
+            let node = self
+                .library
+                .create_folder(p, n)
+                .map_err(|e| errno("フォルダの作成", e))?;
+            self.attr(&self.library.index(), node).ok_or(Errno::ENOENT)
+        });
+        match result {
+            Ok(a) => reply.entry(&TTL, &a, GENERATION),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        done(
+            reply,
+            target(parent, name)
+                .and_then(|(p, n)| self.library.remove_folder(p, n).map_err(|e| errno("フォルダの削除", e))),
+        );
+    }
+
+    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        done(
+            reply,
+            target(parent, name).and_then(|(p, n)| self.library.remove_file(p, n).map_err(|e| errno("画像の削除", e))),
+        );
+    }
+
+    fn rename(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        flags: RenameFlags,
+        _owner: Option<Owner>,
+        reply: ReplyEmpty,
+    ) {
+        // 既にあるものは上書きしないので、RENAME_NOREPLACE はあってもなくても同じ
+        if !(flags - RenameFlags::RENAME_NOREPLACE).is_empty() {
+            return reply.error(Errno::EINVAL);
+        }
+        let result = target(parent, name).and_then(|(p, n)| {
+            let (to, new) = target(newparent, newname)?;
+            self.library.rename(p, n, to, new).map_err(|e| errno("移動・改名", e))
+        });
+        done(reply, result);
+    }
+
+    // 外からの取り込みはフェーズ4で作る
+    fn create(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _mode: Mode,
+        _umask: Mode,
+        _flags: OpenFlags,
+        _kill: bool,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
+        reply: ReplyCreate,
+    ) {
+        reply.error(Errno::EPERM);
+    }
+
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
         if flags.acc_mode() != OpenAccMode::O_RDONLY {
-            return reply.error(Errno::EROFS);
+            // 中身の書き換えはフェーズ4で作る
+            return reply.error(Errno::EPERM);
         }
-        match decode(ino).ok_or(Errno::ENOENT).and_then(|n| self.open_image(n)) {
-            Ok((file, same)) => {
+        match decode(ino)
+            .ok_or(Errno::ENOENT)
+            .and_then(|n| self.library.open_image(n).map_err(|e| errno("画像を開く処理", e)))
+        {
+            Ok(file) => {
                 debug!("open {ino:?}");
                 // 中身が変わっていなければ、前に読んだ内容をカーネルに使い回してもらう
-                let flags = if same {
+                let flags = if file.unchanged {
                     FopenFlags::FOPEN_KEEP_CACHE
                 } else {
                     FopenFlags::empty()
@@ -200,7 +371,7 @@ impl Filesystem for TagFs {
         let mut buf = vec![0; size as usize];
         let mut done = 0;
         while done < buf.len() {
-            match file.read_at(&mut buf[done..], offset + done as u64) {
+            match file.file.read_at(&mut buf[done..], offset + done as u64) {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}

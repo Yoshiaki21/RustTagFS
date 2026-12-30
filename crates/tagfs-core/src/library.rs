@@ -2,17 +2,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
-use tagfs_meta::{Metadata, XmpKind, read_metadata};
+use tagfs_meta::{Metadata, Writer, XmpKind, read_metadata};
 use tracing::{info, warn};
 
 use crate::db::{Db, Loaded, Record};
 use crate::index::{Image, ImageId, Index};
+use crate::queue::Queue;
 use crate::scan::{Found, scan};
-use crate::{Error, Result, names, tags};
+use crate::{Error, FolderId, Result, names, tags};
 
 /// 起動時に行ったことの件数と時間。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,10 +41,22 @@ pub struct StartReport {
     pub index_time: Duration,
 }
 
+/// 変更をカーネルへ伝える相手。
+pub trait Listener: Send + Sync {
+    /// 画像のファイルを差し替えた。大きさと中身のキャッシュを捨てること。呼び出しは、伝え終わるまで戻らないこと。
+    fn rewritten(&self, id: ImageId, folders: &[FolderId]);
+    /// フォルダのこの名前について、覚えていることを捨てること。FUSE の応答中に呼ばれるので、待たずに戻ること。
+    fn changed_name(&self, folder: FolderId, name: &str);
+}
+
+/// ロックは「画像ごとのロック（queue）→ DB → 索引」の順に取る。索引を持ったまま、ほかを取らない。
 pub struct Library {
     root: PathBuf,
     db: Mutex<Db>,
     index: RwLock<Index>,
+    pub(crate) queue: Queue,
+    pub(crate) writer: Writer,
+    listener: OnceLock<Box<dyn Listener>>,
 }
 
 /// 調べ直しが必要な画像。
@@ -55,7 +68,7 @@ struct Todo {
 
 impl Library {
     /// DBと元フォルダを突き合わせ、索引を作る。元フォルダの画像には書き込まない。
-    pub fn open(root: &Path, db_path: &Path) -> Result<(Self, StartReport)> {
+    pub fn open(root: &Path, db_path: &Path, exiftool: &Path) -> Result<(Self, StartReport)> {
         let mut report = StartReport::default();
         let mut clock = Instant::now();
         let mut lap = || std::mem::replace(&mut clock, Instant::now()).elapsed();
@@ -64,7 +77,7 @@ impl Library {
         let Loaded {
             tags: mut tag_rows,
             mut images,
-            pending,
+            mut pending,
         } = db.load()?;
         report.load_time = lap();
 
@@ -157,6 +170,7 @@ impl Library {
                 let id = tx.put(old, &record)?;
                 if restore {
                     tx.queue_write(id)?;
+                    pending.insert(id);
                     report.restored += 1;
                 }
                 images.insert(id, record.image);
@@ -179,14 +193,17 @@ impl Library {
                 report.hidden
             );
         }
-        Ok((
-            Self {
-                root: root.to_owned(),
-                db: Mutex::new(db),
-                index: RwLock::new(index),
-            },
-            report,
-        ))
+        // 見せない画像（実体を確かめられなかったもの）は書かず、待ちのまま残す
+        pending.retain(|id| index.image(*id).is_some());
+        let library = Self {
+            root: root.to_owned(),
+            db: Mutex::new(db),
+            index: RwLock::new(index),
+            queue: Queue::new(pending),
+            writer: Writer::new(exiftool),
+            listener: OnceLock::new(),
+        };
+        Ok((library, report))
     }
 
     pub fn root(&self) -> &Path {
@@ -196,6 +213,23 @@ impl Library {
     /// 索引を読む。持っている間にファイルやDBを触らないこと。
     pub fn index(&self) -> RwLockReadGuard<'_, Index> {
         self.index.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn index_mut(&self) -> RwLockWriteGuard<'_, Index> {
+        self.index.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn db(&self) -> MutexGuard<'_, Db> {
+        self.db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 変更を伝える相手を決める。1回だけ呼べる。
+    pub fn set_listener(&self, listener: Box<dyn Listener>) {
+        let _ = self.listener.set(listener);
+    }
+
+    pub(crate) fn listener(&self) -> Option<&dyn Listener> {
+        self.listener.get().map(|l| &**l)
     }
 
     pub fn with_db<T>(&self, f: impl FnOnce(&mut Db) -> T) -> T {

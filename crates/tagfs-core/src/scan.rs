@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
-use tagfs_meta::Format;
-use tracing::warn;
+use tagfs_meta::{Format, TEMP_PREFIX};
+use tracing::{info, warn};
 
 use crate::{Result, TRASH_DIR, WORK_DIR};
 
@@ -30,6 +30,7 @@ pub(crate) struct Scan {
 pub fn is_target(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     Format::from_extension(name).is_some()
+        && !name.starts_with(TEMP_PREFIX)
         && lower != "folder.jpg"
         && !lower.contains("_exiftool_tmp")
         && !lower.starts_with("~exiftool_tmp")
@@ -98,6 +99,14 @@ fn walk<'s>(
                 }
                 continue;
             };
+            if name.to_string_lossy().starts_with(TEMP_PREFIX) {
+                // 差し替える前に落ちたときの残り。元の画像は無事なので消す
+                match fs::remove_file(root.join(&path)) {
+                    Ok(()) => info!("書きかけの一時ファイルを消しました: {}", path.display()),
+                    Err(e) => warn!("一時ファイル {} を消せません: {e}", path.display()),
+                }
+                continue;
+            }
             if !is_target(name.to_str().unwrap_or(text)) {
                 continue;
             }

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 pub type ImageId = i64;
 pub type TagId = i64;
@@ -38,6 +39,8 @@ impl Image {
 #[derive(Debug, Default)]
 pub struct Folder {
     entries: Vec<(Arc<str>, ImageId)>,
+    /// 起動してから中身が変わった時刻
+    changed: Option<SystemTime>,
 }
 
 impl Folder {
@@ -49,6 +52,10 @@ impl Folder {
         &self.entries
     }
 
+    pub fn changed(&self) -> Option<SystemTime> {
+        self.changed
+    }
+
     fn find(&self, name: &str) -> Result<usize, usize> {
         self.entries.binary_search_by(|(n, _)| (**n).cmp(name))
     }
@@ -56,12 +63,14 @@ impl Folder {
     fn insert(&mut self, name: Arc<str>, id: ImageId) {
         if let Err(i) = self.find(&name) {
             self.entries.insert(i, (name, id));
+            self.changed = Some(SystemTime::now());
         }
     }
 
     fn remove(&mut self, name: &str) {
         if let Ok(i) = self.find(name) {
             self.entries.remove(i);
+            self.changed = Some(SystemTime::now());
         }
     }
 }
@@ -78,6 +87,8 @@ pub struct Index {
     tags: HashMap<TagId, Tag>,
     /// 比較用の値 → タグ
     keys: HashMap<String, TagId>,
+    /// 表示名 → 画像
+    names: HashMap<Arc<str>, ImageId>,
     untagged: Folder,
 }
 
@@ -102,12 +113,18 @@ impl Index {
         folders
             .chain([&mut index.untagged])
             .for_each(|f| f.entries.sort_unstable());
+        index.names = images.iter().map(|(id, i)| (i.name.clone(), *id)).collect();
         index.images = images;
         index
     }
 
     pub fn image(&self, id: ImageId) -> Option<&Image> {
         self.images.get(&id)
+    }
+
+    /// 表示名から画像を探す。表示名は全体で一意。
+    pub fn image_named(&self, name: &str) -> Option<ImageId> {
+        self.names.get(name).copied()
     }
 
     pub fn image_count(&self) -> usize {
@@ -147,6 +164,29 @@ impl Index {
         );
     }
 
+    /// タグの名前を変える。
+    pub fn rename_tag(&mut self, id: TagId, name: &str, key: String) {
+        if let Some(t) = self.tags.get_mut(&id) {
+            t.name = name.into();
+            self.keys.retain(|_, v| *v != id);
+            self.keys.insert(key, id);
+        }
+    }
+
+    /// 画像が1枚もなくなったタグを消す。
+    pub fn remove_tag(&mut self, id: TagId) {
+        self.tags.remove(&id);
+        self.keys.retain(|_, v| *v != id);
+    }
+
+    /// ファイルを書き換えた後の大きさと更新時刻を入れる。名前とタグは変わらないので、表は直さなくてよい。
+    pub fn rewritten(&mut self, id: ImageId, size: u64, mtime: i64) {
+        if let Some(i) = self.images.get_mut(&id) {
+            i.size = size;
+            i.mtime = mtime;
+        }
+    }
+
     /// 画像を追加または置き換える。関係するフォルダの表も直す。
     pub fn put(&mut self, id: ImageId, image: Image) {
         self.remove(id);
@@ -158,6 +198,7 @@ impl Index {
         if image.is_untagged() {
             self.untagged.insert(image.name.clone(), id);
         }
+        self.names.insert(image.name.clone(), id);
         self.images.insert(id, image);
     }
 
@@ -169,6 +210,7 @@ impl Index {
             }
         }
         self.untagged.remove(&image.name);
+        self.names.remove(&image.name);
         Some(image)
     }
 }
@@ -243,7 +285,8 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!((a.parent(), sea.parent()), (sea, tagged));
         assert_eq!(index.attr(a), Some(Attr::Image { size: 1, mtime: 7 }));
-        assert_eq!(index.attr(Node::Image(FolderId::Untagged, 10)), None);
+        assert_eq!(index.attr(Node::Image(FolderId::Untagged, 10)), index.attr(a));
+        assert_eq!(index.attr(Node::Image(FolderId::Untagged, 11)), None);
         assert_eq!(index.attr(Node::Folder(FolderId::Tag(9))), None);
         let names = |n| {
             index

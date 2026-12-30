@@ -15,6 +15,9 @@ impl Container for Jpeg {
         let mut body = Vec::new();
         let mut packets: Vec<Vec<u8>> = Vec::new();
         let mut extended = BTreeMap::new();
+        // XMP がなければ、先頭に並ぶ JFIF と Exif の後ろに入れる
+        let mut xmp_at = 2..2;
+        let mut leading = true;
         loop {
             let [ff, marker] = src.array(at)?;
             if ff != 0xFF {
@@ -51,7 +54,15 @@ impl Container for Jpeg {
             match marker {
                 0xE1 if data_len > XMP.len() as u64 => {
                     let segment = src.vec(data, data_len)?;
+                    if leading && segment.starts_with(b"Exif\0") {
+                        xmp_at = next..next;
+                    } else {
+                        leading = false;
+                    }
                     if let Some(p) = segment.strip_prefix(XMP) {
+                        if packets.is_empty() {
+                            xmp_at = at..next;
+                        }
                         packets.push(p.to_vec());
                     } else if let Some(p) = segment.strip_prefix(EXTENDED) {
                         // GUID 32バイト、全体の長さ4バイト、この区画の位置4バイト
@@ -61,8 +72,10 @@ impl Container for Jpeg {
                         }
                     }
                 }
-                0xE0..=0xEF | 0xFE => {}
+                0xE0 if leading => xmp_at = next..next,
+                0xE0..=0xEF | 0xFE => leading = false,
                 _ => {
+                    leading = false;
                     if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
                         let [_, h1, h0, w1, w0] = src.array(data)?;
                         size = Some((
@@ -96,6 +109,13 @@ impl Container for Jpeg {
             comparable: true,
             xmp: packets,
             xmp_kind,
+            xmp_at,
         })
+    }
+
+    fn wrap(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        let len = u16::try_from(2 + XMP.len() + packet.len())
+            .map_err(|_| MetaError::Unsupported("JPEGの1区画に収まらないXMP"))?;
+        Ok([&[0xFF, 0xE1], &len.to_be_bytes()[..], XMP, packet].concat())
     }
 }

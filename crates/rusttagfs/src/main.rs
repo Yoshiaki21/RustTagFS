@@ -24,7 +24,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 仮想フォルダをマウントする（今は読み取り専用）
+    /// 仮想フォルダをマウントする
     Mount {
         /// 画像が入っている元フォルダ
         source: PathBuf,

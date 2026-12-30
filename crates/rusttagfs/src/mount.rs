@@ -1,11 +1,11 @@
 use std::fs::{self, File, TryLockError};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use tagfs_core::Library;
+use tagfs_core::{Library, Writers};
 use tagfs_fuse::Mounted;
 
 use crate::paths;
@@ -19,25 +19,62 @@ pub fn run(source: &Path, mount_point: &Path) -> Result<(), String> {
 
     // 起動の途中で止められてもよいように、合図は先に受け付ける
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(|e| format!("合図を受け取れません: {e}"))?;
-    let (library, report) = Library::open(&source, &data.join("tagfs.db")).map_err(|e| e.to_string())?;
-    let mut mounted = Mounted::new(Arc::new(library), &mount_point).map_err(|e| format!("マウントできません: {e}"))?;
+    let (library, report) =
+        Library::open(&source, &data.join("tagfs.db"), Path::new("exiftool")).map_err(|e| e.to_string())?;
+    let library = Arc::new(library);
+    let mut mounted = Mounted::new(library.clone(), &mount_point).map_err(|e| format!("マウントできません: {e}"))?;
+    let writers = Writers::start(&library);
     let mut unmounter = mounted.unmounter();
+    let waiting = library.clone();
+    // 先に終わった方の知らせで終了する。アンマウントした後も、ファイルを開いたままのソフトがある間は
+    // run が戻らないが、読むだけのソフトを待つ必要はない
+    let (finished, wait) = mpsc::channel();
+    let unmounted = finished.clone();
     std::thread::spawn(move || {
         for _ in signals.forever() {
+            let n = waiting.waiting_writes();
+            if n > 0 {
+                say(io::stderr(), &format!("{n} 枚の画像にタグを書いてから終了します"));
+            }
+            waiting.wait_writes();
             match unmounter.unmount() {
-                Ok(()) => break,
-                Err(e) => eprintln!("アンマウントできません（使用中のソフトを閉じて、もう一度止めてください）: {e}"),
+                Ok(()) => {
+                    let _ = unmounted.send(Ok(()));
+                    break;
+                }
+                Err(e) => say(
+                    io::stderr(),
+                    &format!("アンマウントできません（使用中のソフトを閉じて、もう一度止めてください）: {e}"),
+                ),
             }
         }
     });
-    println!(
-        "マウントしました: {}（画像 {} 枚）",
-        mount_point.display(),
-        report.images
+    say(
+        io::stdout(),
+        &format!(
+            "マウントしました: {}（画像 {} 枚）",
+            mount_point.display(),
+            report.images
+        ),
     );
-    mounted.run().map_err(|e| format!("マウントが異常終了しました: {e}"))?;
-    println!("アンマウントしました");
+    std::thread::spawn(move || finished.send(mounted.run()));
+    let result = wait.recv().unwrap_or(Ok(()));
+    // 合図を使わずにアンマウントされた場合のために、残りを書く
+    let left = writers.finish();
+    result.map_err(|e| format!("マウントが異常終了しました: {e}"))?;
+    if left > 0 {
+        say(
+            io::stdout(),
+            &format!("{left} 枚の画像にタグを書けませんでした。次の起動で書きます"),
+        );
+    }
+    say(io::stdout(), "アンマウントしました");
     Ok(())
+}
+
+/// 1行表示する。端末が閉じられていても、終了処理を止めない。
+fn say(mut out: impl Write, line: &str) {
+    let _ = writeln!(out, "{line}");
 }
 
 /// 正規化したパスを返す。画像を失う恐れのある組み合わせは拒否する。

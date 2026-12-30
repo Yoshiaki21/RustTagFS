@@ -55,20 +55,24 @@
 | Dolphin・cp・mv が出す呼び出しと設計への影響 | `docs/dolphin調査.md` |
 | 起動時の突き合わせ、タグの復元の判断 | `crates/tagfs-core/src/library.rs` |
 | メモリの索引（フォルダごとの表） | `crates/tagfs-core/src/index.rs` |
+| 仮想フォルダでの操作（作成・移動・改名・削除・開く） | `crates/tagfs-core/src/ops.rs` |
+| 裏での書き込み（待ち行列、再試行、終了時の書き切り） | `crates/tagfs-core/src/queue.rs` |
 | DBの表と読み書き | `crates/tagfs-core/src/db.rs` |
 | タグ名の規則 / 表示名の番号 / 走査と除外 | `crates/tagfs-core/src/{tags,names,scan}.rs` |
 | 形式ごとの構造の解析（trait `Container`） | `crates/tagfs-meta/src/{png,jpeg,jxl}.rs` |
-| XMP の項目の読み取り | `crates/tagfs-meta/src/xmp.rs` |
+| XMP の項目の読み取りと書き換え、控えからの引き継ぎ | `crates/tagfs-meta/src/xmp.rs` |
+| ファイルの差し替え（直接書き込みと ExifTool の選択） / 常駐 ExifTool | `crates/tagfs-meta/src/{write,exiftool}.rs` |
 | テスト画像の生成（feature `testimg`） | `crates/tagfs-meta/src/testimg.rs` |
 | 起動時間の計測 | `crates/tagfs-core/examples/scan_bench.rs` |
 | 似た画像の判定 | `crates/tagfs-similar/` |
 | 仮想フォルダの見え方（一覧・検索・属性） | `crates/tagfs-core/src/view.rs` |
-| FUSE の呼び出しの受け口（引数とエラーの変換だけ） / マウントの設定 | `crates/tagfs-fuse/src/{fs,lib}.rs` |
+| FUSE の呼び出しの受け口（引数とエラーの変換だけ）、カーネルへの通知 / マウントの設定 | `crates/tagfs-fuse/src/{fs,lib}.rs` |
 | inode 番号の決め方 | `crates/tagfs-fuse/src/ino.rs` |
 | 呼び出しを記録する調査用FUSE | `crates/tagfs-fuse/examples/probe.rs` |
 | コマンド、二重起動の防止、終了の合図 / DBの置き場所 | `crates/rusttagfs/src/{mount,paths}.rs` |
-| 実際にマウントする結合テスト | `crates/rusttagfs/tests/mount.rs` |
-| 一覧の速度の計測 | `tools/bench/list.sh` |
+| 実際にマウントする結合テスト（表示 / 操作 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,common/mod}.rs` |
+| 一覧 / タグ操作の速度の計測 | `tools/bench/{list.sh,ops.py}` |
+| Dolphin での手動確認の手順 | `docs/手動確認.md` |
 | 隔離したKDE環境で Dolphin を自動操作する | `tools/investigate/` |
 | CI | `.github/workflows/ci.yml` |
 | 現行版の仕様を確認する（読むだけ） | `/home/lucifar/GitHub/TagFS/` |
@@ -106,6 +110,8 @@
 タグの保存
 - XMP の `dc:subject` と `rusttagfs:Managed` / `rusttagfs:ImageDate` だけを書き換える。画像本体とほかのメタデータは1バイトも変えない。IPTC は書かない
 - 一時ファイル → fsync → rename。DBにも同じタグとXMPの控えを持ち、編集で消えたら書き戻す
+- ロックは「画像ごと（queue）→ DB → 索引」の順に取る（逆に取ると互いに待ち続ける）
+- 開いている画像は書き換えない（読んでいる途中で中身が入れ替わるため）。閉じられてから書く
 - 自分の書き込みは、サイズと更新時刻が索引と一致するかで見分ける
 
 移行と似た画像
@@ -120,7 +126,9 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features
 cargo test --workspace --all-features   # exiftool・cjxl・convert が必要
 cargo run --release --example scan_bench -- <空のフォルダ> [枚数]
+cargo build --release -p rusttagfs && cargo build --release -p tagfs-core --example scan_bench && tools/bench/ops.py <存在しないフォルダ>
 cargo build --examples && tools/investigate/dolphin.sh <作業フォルダ> <シナリオ>
+cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <シナリオ>   # 実物で確かめる
 ```
 
 ### 6. 既知の制約・注意点
@@ -128,6 +136,9 @@ cargo build --examples && tools/investigate/dolphin.sh <作業フォルダ> <シ
 - **本物の画像フォルダをマウントしない**。テスト画像はその場で生成し、著作物をリポジトリに入れない
 - fuser の `Subtype` は指定しない（種別が `fuse.*` だと Dolphin がサムネイルを出さない）
 - `readdirplus` は `.` と `..` を必ず返す（ないと空のフォルダに貼り付けられない）
+- `inval_entry` は FUSE の応答中に送らない（カーネルがフォルダをロックしているため固まる）。別スレッドから送るので、移動の直後は一瞬だけ古い名前が残る
+- 移動した直後のカーネルは、移動前のフォルダの inode のまま問い合わせてくる
+- XMP のある JPEG から可逆変換した JXL は、タグを変えると元の JPEG に戻せなくなる（`jbrd` が元の XMP の長さを持つため。ExifTool でも同じ。表示される画像は変わらない）
 - `Notifier` だけでは開いたままの Dolphin は更新されない
 - `.part` からの改名は、ファイルを開いたまま来る。`flush` は何度も来る。`release` は `cp` の終了を待たせない
 - `xmp_toolkit` は途中で切れたXMLを空のXMPとして受け入れる。`xmp::parse` で先に検査している

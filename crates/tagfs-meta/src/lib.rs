@@ -2,12 +2,15 @@
 //!
 //! 画像を展開せず、入れ物の構造だけを調べる。本体のデータは読み飛ばすので、大きな画像でも速い。
 
+mod exiftool;
 mod jpeg;
 mod jxl;
 mod png;
 mod source;
+mod write;
 mod xmp;
 
+pub use write::{TEMP_PREFIX, TagUpdate, Writer, Written};
 pub use xmp::NAMESPACE;
 
 #[cfg(any(test, feature = "testimg"))]
@@ -71,6 +74,13 @@ pub enum MetaError {
     UnknownFormat,
     #[error("画像の構造が壊れています: {0}")]
     Broken(&'static str),
+    /// 直接は書けない構造。ExifTool へ回す
+    #[error("直接書き込めない構造です: {0}")]
+    Unsupported(&'static str),
+    #[error("ExifTool で書き込めません: {0}")]
+    ExifTool(String),
+    #[error("書き込んだ結果が目標と一致しません")]
+    Verify,
 }
 
 pub type Result<T> = std::result::Result<T, MetaError>;
@@ -85,7 +95,7 @@ pub struct ImageInfo {
     pub body_len: u64,
 }
 
-/// XMP の入れ方。`Plain` と `None` 以外は、直接書き換えずに ExifTool へ回す。
+/// XMP の入れ方。`Extended`・`Multiple`・`Broken` は、直接書き換えずに ExifTool へ回す。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum XmpKind {
     #[default]
@@ -116,10 +126,10 @@ pub struct Metadata {
     pub xmp_kind: XmpKind,
 }
 
-/// 画像本体を作る部品。
+/// 画像本体や、書き換えた後のファイルを作る部品。
 enum Part {
-    /// 区切りとして混ぜるバイト列。大きさには数えない
-    Mark(Vec<u8>),
+    /// ファイルにないバイト列。本体では区切りとして混ぜ、大きさには数えない
+    Bytes(Vec<u8>),
     /// ファイル内の範囲
     Range { offset: u64, len: u64 },
 }
@@ -134,11 +144,37 @@ struct Layout {
     /// XMP の本文。JPEG の拡張 XMP があれば2つ目に入る
     xmp: Vec<Vec<u8>>,
     xmp_kind: XmpKind,
+    /// 今の XMP が占める範囲（入れ物の見出しを含む）。XMP がなければ、入れるべき位置の空の範囲
+    xmp_at: std::ops::Range<u64>,
 }
 
 /// 形式ごとの処理。
 trait Container: Sync {
     fn parse(&self, src: &mut Source<'_>) -> Result<Layout>;
+
+    /// XMP を、この形式の入れ物に包む。
+    fn wrap(&self, packet: &[u8]) -> Result<Vec<u8>>;
+
+    /// XMP を差し替えたファイルの部品を返す。ほかの部分は1バイトも変えない。
+    fn replace(&self, layout: &Layout, len: u64, packet: &[u8]) -> Result<Vec<Part>> {
+        splice(self, layout, len, packet)
+    }
+}
+
+/// XMP の範囲だけを差し替える。
+fn splice(c: &(impl Container + ?Sized), layout: &Layout, len: u64, packet: &[u8]) -> Result<Vec<Part>> {
+    let at = &layout.xmp_at;
+    Ok(vec![
+        Part::Range {
+            offset: 0,
+            len: at.start,
+        },
+        Part::Bytes(c.wrap(packet)?),
+        Part::Range {
+            offset: at.end,
+            len: len - at.end,
+        },
+    ])
 }
 
 trait ReadSeek: Read + Seek {}
@@ -169,6 +205,10 @@ fn layout(src: &mut Source<'_>) -> Result<(Format, Layout)> {
 pub fn read_metadata(path: &Path) -> Result<Metadata> {
     let mut file = File::open(path)?;
     let (format, l) = layout(&mut Source::new(&mut file)?)?;
+    Ok(metadata(format, &l))
+}
+
+fn metadata(format: Format, l: &Layout) -> Metadata {
     let body_len = l
         .body
         .iter()
@@ -200,8 +240,8 @@ pub fn read_metadata(path: &Path) -> Result<Metadata> {
             Err(()) => meta.xmp_kind = XmpKind::Broken,
         }
     }
-    meta.xmp = l.xmp.into_iter().next();
-    Ok(meta)
+    meta.xmp = l.xmp.first().cloned();
+    meta
 }
 
 /// 画像本体のハッシュ。タグなどのメタデータが違っても、本体が同じなら同じ値になる。
@@ -219,7 +259,7 @@ pub fn body_hash(path: &Path) -> Result<Option<[u8; 32]>> {
     let mut buf = vec![0; 256 * 1024];
     for part in l.body {
         match part {
-            Part::Mark(m) => {
+            Part::Bytes(m) => {
                 hash.update(&m);
             }
             Part::Range { mut offset, mut len } => {

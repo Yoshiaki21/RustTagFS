@@ -11,19 +11,18 @@ use std::sync::Arc;
 use fuser::{Config, MountOption, Session, SessionUnmounter};
 use tagfs_core::Library;
 
-use fs::TagFs;
+use fs::{Kernel, TagFs};
 
 /// マウントした仮想フォルダ。破棄するとアンマウントされる。
 pub struct Mounted(Session<TagFs>);
 
 impl Mounted {
-    /// 読み取り専用でマウントする。応答は `run` を呼ぶまで始まらない。
+    /// マウントする。応答は `run` を呼ぶまで始まらない。
     pub fn new(library: Arc<Library>, mount_point: &Path) -> io::Result<Self> {
         let mut config = Config::default();
         // Subtype は指定しない。種別が fuse.* になると、Dolphin が遅い場所とみなしてサムネイルを出さなくなる
         config.mount_options = vec![
             MountOption::FSName("rusttagfs".into()),
-            MountOption::RO,
             MountOption::NoDev,
             MountOption::NoSuid,
             // 権限の確認をカーネルに任せ、access の呼び出しをなくす
@@ -34,12 +33,14 @@ impl Mounted {
         // 異常終了してもマウントが残らないようにする。古い fusermount3 は対応していないので、その場合は付けない
         let mut auto = config.clone();
         auto.mount_options.push(MountOption::AutoUnmount);
-        match Session::new(TagFs::new(library.clone()), mount_point, &auto) {
+        let session = match Session::new(TagFs::new(library.clone()), mount_point, &auto) {
             Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-                Session::new(TagFs::new(library), mount_point, &config).map(Self)
+                Session::new(TagFs::new(library.clone()), mount_point, &config)
             }
-            r => r.map(Self),
-        }
+            r => r,
+        }?;
+        library.set_listener(Box::new(Kernel::new(session.notifier())));
+        Ok(Self(session))
     }
 
     /// 別のスレッドからアンマウントするためのもの。

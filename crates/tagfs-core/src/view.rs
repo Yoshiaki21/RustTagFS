@@ -1,8 +1,10 @@
 //! 仮想フォルダの見え方。索引だけを見て答え、ファイルにもDBにも触らない。
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use crate::index::{Folder, ImageId, Index, TagId};
+use crate::TagName;
+use crate::index::{Folder, Image, ImageId, Index, TagId};
 
 pub const TAGGED: &str = "タグあり";
 pub const UNTAGGED: &str = "タグなし";
@@ -26,7 +28,9 @@ pub enum Node {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Attr {
-    Folder,
+    Folder {
+        changed: Option<SystemTime>,
+    },
     /// `mtime` は見せる更新日時（1970年からのナノ秒）
     Image {
         size: u64,
@@ -50,6 +54,16 @@ impl Node {
     }
 }
 
+impl Image {
+    /// この画像が現れるフォルダ。
+    pub fn folders(&self) -> Vec<FolderId> {
+        if self.is_untagged() {
+            return vec![FolderId::Untagged];
+        }
+        self.tags.iter().map(|t| FolderId::Tag(*t)).collect()
+    }
+}
+
 impl Index {
     fn folder(&self, id: FolderId) -> Option<&Folder> {
         match id {
@@ -66,10 +80,10 @@ impl Index {
                 UNTAGGED => Some(Node::Folder(FolderId::Untagged)),
                 _ => None,
             },
-            // 1つのフォルダが2つの名前で見えると混乱のもとなので、登録した表記だけを受け付ける
+            // 前後の空白と NFC の違いは作成時と同じように吸収する。大文字小文字だけが違う名前は受け付けない
             Node::Tagged => self
                 .tag(name)
-                .filter(|id| self.tag_name(*id).is_some_and(|n| **n == *name))
+                .filter(|id| TagName::parse(name).is_ok_and(|n| self.tag_name(*id).is_some_and(|t| **t == *n.as_str())))
                 .map(|id| Node::Folder(FolderId::Tag(id))),
             Node::Folder(id) => self.folder(id)?.get(name).map(|image| Node::Image(id, image)),
             Node::Image(..) => None,
@@ -109,22 +123,16 @@ impl Index {
         }
     }
 
-    /// 属性。画像がそのフォルダからなくなっていれば `None`。
+    /// 属性。画像は、そのフォルダからなくなっていても答える。
+    /// 移動した直後のカーネルは、移動前のフォルダの inode のまま問い合わせてくるためである。
     pub fn attr(&self, node: Node) -> Option<Attr> {
         match node {
-            Node::Root | Node::Tagged => Some(Attr::Folder),
-            Node::Folder(id) => self.folder(id).map(|_| Attr::Folder),
-            Node::Image(folder, id) => {
-                let image = self.image(id)?;
-                let here = match folder {
-                    FolderId::Untagged => image.is_untagged(),
-                    FolderId::Tag(tag) => image.tags.contains(&tag),
-                };
-                here.then(|| Attr::Image {
-                    size: image.size,
-                    mtime: image.shown_time(),
-                })
-            }
+            Node::Root | Node::Tagged => Some(Attr::Folder { changed: None }),
+            Node::Folder(id) => self.folder(id).map(|f| Attr::Folder { changed: f.changed() }),
+            Node::Image(_, id) => self.image(id).map(|i| Attr::Image {
+                size: i.size,
+                mtime: i.shown_time(),
+            }),
         }
     }
 }

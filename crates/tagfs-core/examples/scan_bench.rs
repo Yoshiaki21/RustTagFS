@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn open(src: &Path, db: &Path) -> tagfs_core::Result<StartReport> {
-    Library::open(src, db).map(|(_, r)| r)
+    Library::open(src, db, Path::new("exiftool")).map(|(_, r)| r)
 }
 
 fn show(name: &str, r: &StartReport) {

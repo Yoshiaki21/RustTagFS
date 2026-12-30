@@ -26,6 +26,18 @@ pub(crate) fn unique(wanted: &str, used: impl Fn(&str) -> bool) -> String {
     }
 }
 
+/// 名前の前に `prefix` を付ける。長すぎれば、拡張子を残して元の名前を縮める。
+pub(crate) fn prefixed(prefix: &str, name: &str) -> String {
+    let (stem, ext) = name
+        .rsplit_once('.')
+        .map_or((name, String::new()), |(s, e)| (s, format!(".{e}")));
+    let mut end = stem.len().min(MAX_BYTES.saturating_sub(prefix.len() + ext.len()));
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{prefix}{}{ext}", &stem[..end])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -42,5 +54,7 @@ mod tests {
         let long = format!("{}.jpg", "あ".repeat(83));
         let name = unique(&long, |n| n == long);
         assert!(name.len() <= 255 && name.ends_with("あ (2).jpg"));
+        let name = prefixed("0123456789_", &long);
+        assert!(name.len() <= 255 && name.starts_with("0123456789_あ") && name.ends_with("あ.jpg"));
     }
 }

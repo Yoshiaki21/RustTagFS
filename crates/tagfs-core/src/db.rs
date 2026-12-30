@@ -63,6 +63,16 @@ pub(crate) struct Record {
     pub xmp: Option<Vec<u8>>,
 }
 
+/// 書き込んだ後のファイルの状態。
+pub(crate) struct FileState<'a> {
+    pub size: u64,
+    pub mtime: i64,
+    pub info: ImageInfo,
+    pub xmp: Option<&'a [u8]>,
+    /// 外部で変更されていて、計算済みのハッシュが当てにならない
+    pub body_changed: bool,
+}
+
 /// 起動時に読むもの。XMP の控えとハッシュは読まない。
 #[derive(Default)]
 pub(crate) struct Loaded {
@@ -162,6 +172,31 @@ impl Db {
         Ok(data.map(unzip).transpose()?)
     }
 
+    /// 規則に合わず、フォルダとして見せていないタグ。
+    pub(crate) fn other_tags(&self, id: ImageId) -> Result<Vec<String>> {
+        let mut q = self
+            .conn
+            .prepare_cached("SELECT value FROM other_tags WHERE image_id = ?1")?;
+        Ok(q.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// ファイルへの書き込みの結果を記録する。
+    ///
+    /// ここだけはディスクに届くのを待たない。停電で失われても、次の起動で同じ書き込みを確かめ直すだけで済む。
+    pub(crate) fn written(&mut self, id: ImageId, w: &FileState, done: bool) -> Result<()> {
+        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let result = self.transaction().and_then(|tx| {
+            tx.file_state(id, w)?;
+            if done {
+                tx.0.prepare_cached("DELETE FROM pending_writes WHERE image_id = ?1")?
+                    .execute([id])?;
+            }
+            tx.commit()
+        });
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        result
+    }
+
     /// 画像情報。読めなかった画像では `None`。
     pub fn info(&self, id: ImageId) -> Result<Option<ImageInfo>> {
         let sql = "SELECT format, width, height, body_len FROM images WHERE id = ?1 AND format IS NOT NULL";
@@ -233,14 +268,61 @@ impl Tx<'_> {
             }
         }
         if let Some(xmp) = &r.xmp {
-            let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
-            z.write_all(xmp)?;
-            let data = z.finish()?;
-            self.0
-                .prepare_cached("INSERT OR REPLACE INTO image_xmp VALUES (?1, ?2)")?
-                .execute(params![id, data])?;
+            self.set_xmp(id, xmp)?;
         }
         Ok(id)
+    }
+
+    fn set_xmp(&self, id: ImageId, xmp: &[u8]) -> Result<()> {
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
+        z.write_all(xmp)?;
+        let data = z.finish()?;
+        self.0
+            .prepare_cached("INSERT OR REPLACE INTO image_xmp VALUES (?1, ?2)")?
+            .execute(params![id, data])?;
+        Ok(())
+    }
+
+    fn file_state(&self, id: ImageId, w: &FileState) -> Result<()> {
+        let mut q = self.0.prepare_cached(
+            "UPDATE images SET size = ?2, mtime = ?3, managed = 1, format = ?4, width = ?5, height = ?6,
+                 body_len = ?7, body_hash = iif(?8, NULL, body_hash) WHERE id = ?1",
+        )?;
+        let i = &w.info;
+        q.execute(params![
+            id,
+            w.size,
+            w.mtime,
+            i.format.as_str(),
+            i.width,
+            i.height,
+            i.body_len,
+            w.body_changed
+        ])?;
+        w.xmp.map_or(Ok(()), |x| self.set_xmp(id, x))
+    }
+
+    /// タグ・日付・名前・場所を変え、ファイルへの書き込み待ちにする（`write` が真のとき）。
+    pub fn change(&self, id: ImageId, i: &Image, write: bool) -> Result<()> {
+        let mut q = self
+            .0
+            .prepare_cached("UPDATE images SET path = ?2, name = ?3, image_date = ?4 WHERE id = ?1")?;
+        q.execute(params![id, db_path(&i.path), &*i.name, i.image_date])?;
+        self.set_tags(id, &i.tags)?;
+        if write { self.queue_write(id) } else { Ok(()) }
+    }
+
+    pub fn rename_tag(&self, id: TagId, name: &TagName) -> Result<()> {
+        self.0.execute(
+            "UPDATE tags SET name = ?2, key = ?3 WHERE id = ?1",
+            params![id, name.as_str(), name.key()],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_tag(&self, id: TagId) -> Result<()> {
+        self.0.execute("DELETE FROM tags WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     fn set_tags(&self, id: ImageId, tags: &[TagId]) -> Result<()> {

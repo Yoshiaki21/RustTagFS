@@ -2,24 +2,29 @@
 # 隔離環境の中で Dolphin を操作し、調査用FUSEに届く呼び出しを記録する。
 # 使い方: dolphin.sh <作業フォルダ> <シナリオ> [probe の追加オプション...]
 #   作業フォルダには seed/（a.png b.jpg c.jxl）と out/（new.png new.jpg new2.jpg）が必要。
+#   環境変数 RUSTTAGFS=1 を付けると、調査用FUSEの代わりに target/debug/rusttagfs で確かめる（refresh 以外）。
 #   結果は <作業フォルダ>/x/<シナリオ+オプション>/ に入る。独立しているので並列に実行できる。
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 if [ "$1" != --inside ]; then
   base=$1 scenario=$2; shift 2
-  tag=$scenario; for o in "$@"; do tag+=,$o; done
+  tag=${RUSTTAGFS:+real,}$scenario; for o in "$@"; do tag+=,$o; done
   dir=$base/x/$tag
   mkdir -p "$dir"/mnt "$dir"/out && cp -r "$base/seed" "$dir/" && cp "$base"/out/new* "$dir/out/"
+  [ -z "${RUSTTAGFS-}" ] || exiftool -q -m -overwrite_original -XMP-dc:Subject=風景 "$dir"/seed/*
   exec timeout 100 "$here/desktop.sh" "$dir" "$here/dolphin.sh" --inside "$dir" "$scenario" "$@" >"$dir/kwin.txt" 2>&1
 fi
 work=$2 scenario=$3; shift 3
 export QT_QPA_PLATFORM=xcb
 mnt=$work/mnt log=$work/log out=$work/out
-coproc P { "$here/../../target/debug/examples/probe" "$mnt" "$work/seed" "$log" "$@"; }
+debug=$here/../../target/debug
+if [ -n "${RUSTTAGFS-}" ]; then coproc P { exec "$debug/rusttagfs" mount "$work/seed" "$mnt" 2>"$log"; }
+else coproc P { "$debug/examples/probe" "$mnt" "$work/seed" "$log" "$@"; }; fi
 read -r _ <&"${P[0]}"
 t=$mnt/タグあり n=$mnt/タグなし
+[ -z "${RUSTTAGFS-}" ] || mkdir "$t/海"
 # coproc のファイル記述子はサブシェルから使えないので、IFS は関数内で変える
-send() { local IFS=$'\t'; printf '%s\n' "$*" >&"${P[1]}"; }
+send() { [ -z "${RUSTTAGFS-}" ] || return 0; local IFS=$'\t'; printf '%s\n' "$*" >&"${P[1]}"; }
 mark() { send mark "$*"; }
 # 1秒間ログが増えなくなるまで待つ
 settle() { local a b=-1 q=0 i=0; while [ $q -lt 5 ] && [ $i -lt 60 ]; do a=$(stat -c %s "$log"); [ "$a" = "$b" ] && q=$((q+1)) || q=0; b=$a; i=$((i+1)); sleep 0.2; done; }
@@ -49,9 +54,10 @@ case $scenario in
   importmv) transfer edit_cut "$out/new2.jpg" "$t/海" 1; ls -l "$out" >"$work/out.txt" ;;
   trash) open w --select "$t/風景/a.png"; mark "ゴミ箱へ"; act w movetotrash; shot 1
          mark "確認画面で実行"; "$here/keys.py" shift+Tab space; settle; shot 2 ;;
-  delete) open w --select "$t/風景/a.png"; mark "完全削除"; act w deletefile; shot 1; "$here/keys.py" Return; settle; shot 2 ;;
-  deldir) open w --select "$t/風景"; mark "フォルダを完全削除"; act w deletefile; shot 1; "$here/keys.py" Return; settle; shot 2 ;;
+  delete) open w --select "$t/風景/a.png"; mark "完全削除"; act w deletefile; shot 1 ;;
+  deldir) open w --select "$t/風景"; mark "フォルダを完全削除"; act w deletefile; shot 1 ;;
   rename) open w --select "$t/風景/a.png"; mark "F2で改名"; act w renamefile; "$here/keys.py" z z Return; settle; shot 1 ;;
+  newdir) open w "$t"; mark "フォルダを作る"; act w create_dir; "$here/keys.py" ctrl+a z z Return; settle; shot 1 ;;
   rendir) open w --select "$t/風景"; mark "F2で改名"; act w renamefile; "$here/keys.py" z z Return; settle; shot 1 ;;
   refresh) open w "$t/風景"; shot 0
     send add タグあり/風景 ext1.png; settle; shot 1-add
@@ -63,4 +69,7 @@ case $scenario in
     dbus-send --session --type=signal / org.kde.KDirNotify.FilesAdded string:"file://$t/風景"; settle; shot 5-kdirnotify ;;
 esac
 find "$HOME/.local/share/Trash" "$mnt" -mindepth 1 >"$work/files.txt" 2>&1
-printf 'quit\n' >&"${P[1]}"; wait "$P_PID"
+if [ -n "${RUSTTAGFS-}" ]; then
+  kill -TERM "$P_PID"; wait "$P_PID"; echo "終了コード $?" >>"$work/files.txt"
+  exiftool -m -s3 -p '$FileName: $Subject' -r "$work/seed" >>"$work/files.txt" 2>/dev/null
+else printf 'quit\n' >&"${P[1]}"; wait "$P_PID"; fi

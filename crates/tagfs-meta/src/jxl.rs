@@ -1,5 +1,5 @@
 use crate::source::Source;
-use crate::{Container, Layout, MetaError, Part, Result, XmpKind, read_limited};
+use crate::{Container, Layout, MetaError, Part, Result, XmpKind, read_limited, splice};
 
 /// コンテナの先頭にある箱
 pub(crate) const SIGNATURE: &[u8; 12] = b"\0\0\0\x0cJXL \r\n\x87\n";
@@ -11,6 +11,9 @@ impl Container for Jxl {
         let mut body = Vec::new();
         let mut xmp = Vec::new();
         let mut kinds = Vec::new();
+        let mut xmp_at = None;
+        // XMP がなければ、最初のコードストリームの前に入れる
+        let mut first_code = 0;
         if src.array::<2>(0)? == [0xFF, 0x0A] {
             body.push((0, src.len()));
         } else {
@@ -29,6 +32,9 @@ impl Container for Jxl {
                     return Err(MetaError::Broken("JXLの箱が途中で切れています"));
                 };
                 let (data, len) = (at + head, size - head);
+                if matches!(&kind, b"jxlc" | b"jxlp") && body.is_empty() {
+                    first_code = at;
+                }
                 match &kind {
                     b"jxlc" => body.push((data, len)),
                     b"jxlp" => {
@@ -42,11 +48,13 @@ impl Container for Jxl {
                     b"xml " => {
                         xmp.push(src.vec(data, len)?);
                         kinds.push(XmpKind::Plain);
+                        xmp_at.get_or_insert(at..end);
                     }
                     b"brob" if len > 4 && src.array::<4>(data)? == *b"xml " => {
                         let packed = src.vec(data + 4, len - 4)?;
                         xmp.push(read_limited(brotli_decompressor::Decompressor::new(&packed[..], 4096))?);
                         kinds.push(XmpKind::Compressed);
+                        xmp_at.get_or_insert(at..end);
                     }
                     _ => {}
                 }
@@ -71,7 +79,26 @@ impl Container for Jxl {
             comparable: true,
             xmp,
             xmp_kind,
+            xmp_at: xmp_at.unwrap_or(first_code..first_code),
         })
+    }
+
+    fn wrap(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        boxed(b"xml ", packet.len() as u64).map(|head| [&head, packet].concat())
+    }
+
+    fn replace(&self, layout: &Layout, len: u64, packet: &[u8]) -> Result<Vec<Part>> {
+        // 範囲が先頭にあるのは、生のコードストリームだけ。コンテナに包む
+        if layout.xmp_at == (0..0) {
+            let brand = b"jxl \0\0\0\0jxl ";
+            let mut head = SIGNATURE.to_vec();
+            head.extend(boxed(b"ftyp", brand.len() as u64)?);
+            head.extend_from_slice(brand);
+            head.extend(self.wrap(packet)?);
+            head.extend(boxed(b"jxlc", len)?);
+            return Ok(vec![Part::Bytes(head), Part::Range { offset: 0, len }]);
+        }
+        splice(self, layout, len, packet)
     }
 }
 
@@ -140,4 +167,10 @@ fn dimensions(head: &[u8]) -> Result<(u32, u32)> {
         u32::try_from(width).map_err(|_| MetaError::Broken("JXLの幅が大きすぎます"))?,
         height,
     ))
+}
+
+/// 箱の見出し。
+fn boxed(kind: &[u8; 4], len: u64) -> Result<Vec<u8>> {
+    let size = u32::try_from(len + 8).map_err(|_| MetaError::Unsupported("4GB以上の箱"))?;
+    Ok([&size.to_be_bytes(), &kind[..]].concat())
 }
