@@ -1,0 +1,16 @@
+[package]
+name = "tagfs-fuse"
+description = "fuser との接続（Linuxのみ）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+# 本体で使い始めるフェーズ2で dependencies に移す
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+fuser.workspace = true
+libc.workspace = true
