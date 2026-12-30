@@ -16,12 +16,14 @@ clap.workspace = true
 jiff.workspace = true
 serde.workspace = true
 tagfs-core.workspace = true
+tagfs-meta.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 signal-hook.workspace = true
 tagfs-fuse.workspace = true
 

@@ -21,6 +21,7 @@ impl Container for Png {
         // XMP がなければ IHDR の直後に入れる
         let mut xmp_at = 0..0;
         let mut texts = Vec::new();
+        let mut exif = 0;
         loop {
             let header: [u8; 8] = src.array(at)?;
             let len = u64::from(u32::from_be_bytes([header[0], header[1], header[2], header[3]]));
@@ -60,6 +61,7 @@ impl Container for Png {
                 }
                 b"IDAT" => data.push(Part::Range { offset: body, len }),
                 b"acTL" => animated = true,
+                b"eXIf" => exif += len,
                 b"iTXt" if len > XMP_KEYWORD.len() as u64 => {
                     let mut key = [0; XMP_KEYWORD.len()];
                     src.read_at(body, &mut key)?;
@@ -93,6 +95,7 @@ impl Container for Png {
             comparable: !animated,
             complete: true,
             texts,
+            exif,
             xmp,
             xmp_kind,
             xmp_at,

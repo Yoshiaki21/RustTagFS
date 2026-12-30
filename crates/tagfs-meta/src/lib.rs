@@ -145,6 +145,8 @@ struct Layout {
     complete: bool,
     /// PNG のテキスト（XMP を除く）のキーワードと範囲
     texts: Vec<(Vec<u8>, std::ops::Range<u64>)>,
+    /// Exif の大きさ
+    exif: u64,
     /// XMP の本文。JPEG の拡張 XMP があれば2つ目に入る
     xmp: Vec<Vec<u8>>,
     xmp_kind: XmpKind,
@@ -289,10 +291,35 @@ pub fn body_hash(path: &Path) -> Result<Option<[u8; 32]>> {
     if !l.comparable {
         return Ok(None);
     }
+    hash_parts(&mut src, format, l.body).map(Some)
+}
+
+/// XMP を除いたファイル全体のハッシュ。本体だけでは比べられない画像を、写した後に確かめるためのもの。
+pub fn outside_xmp_hash(path: &Path) -> Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut src = Source::new(&mut file)?;
+    let (format, l) = layout(&mut src)?;
+    let range = |offset, end| Part::Range {
+        offset,
+        len: end - offset,
+    };
+    let parts = vec![range(0, l.xmp_at.start), range(l.xmp_at.end, src.len())];
+    hash_parts(&mut src, format, parts)
+}
+
+/// `dc:subject` と本ソフトの印を除いた、XMP・Exif・PNG のテキストの量。
+pub fn metadata_amount(path: &Path) -> Result<u64> {
+    let mut file = File::open(path)?;
+    let (_, l) = layout(&mut Source::new(&mut file)?)?;
+    let texts: u64 = l.texts.iter().map(|(_, r)| r.end - r.start).sum();
+    Ok(l.exif + texts + l.xmp.iter().map(|p| xmp::amount(p)).sum::<u64>())
+}
+
+fn hash_parts(src: &mut Source<'_>, format: Format, parts: Vec<Part>) -> Result<[u8; 32]> {
     let mut hash = blake3::Hasher::new();
     hash.update(format.as_str().as_bytes());
     let mut buf = vec![0; 256 * 1024];
-    for part in l.body {
+    for part in parts {
         match part {
             Part::Bytes(m) => {
                 hash.update(&m);
@@ -308,7 +335,7 @@ pub fn body_hash(path: &Path) -> Result<Option<[u8; 32]>> {
             }
         }
     }
-    Ok(Some(hash.finalize().into()))
+    Ok(hash.finalize().into())
 }
 
 /// 展開した XMP の上限。壊れたデータでメモリを使い切らないようにする。

@@ -15,6 +15,7 @@ impl Container for Jxl {
         // XMP がなければ、最初のコードストリームの前に入れる
         let mut first_code = 0;
         let mut complete = true;
+        let mut exif = 0;
         if src.array::<2>(0)? == [0xFF, 0x0A] {
             body.push((0, src.len()));
         } else {
@@ -58,6 +59,8 @@ impl Container for Jxl {
                         kinds.push(XmpKind::Compressed);
                         xmp_at.get_or_insert(at..end);
                     }
+                    b"Exif" => exif += len,
+                    b"brob" if len > 4 && src.array::<4>(data)? == *b"Exif" => exif += len,
                     _ => {}
                 }
                 at = end;
@@ -81,6 +84,7 @@ impl Container for Jxl {
             comparable: true,
             complete,
             texts: Vec::new(),
+            exif,
             xmp,
             xmp_kind,
             xmp_at: xmp_at.unwrap_or(first_code..first_code),

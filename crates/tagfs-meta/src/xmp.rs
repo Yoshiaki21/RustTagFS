@@ -71,6 +71,15 @@ pub(crate) fn update(current: Option<&[u8]>, to: &TagUpdate) -> Result<Vec<u8>, 
     Ok(text.into_bytes())
 }
 
+/// タグと印を除いた項目の量。空白や書き方の違いには左右されない。
+pub(crate) fn amount(packet: &[u8]) -> u64 {
+    let all = read(packet).and_then(|m| others(&m));
+    // 読めないものも、情報がないとはみなさない
+    all.map_or(packet.trim_ascii().len() as u64, |all| {
+        all.iter().map(|(_, n, v)| (n.len() + v.value.len()) as u64).sum()
+    })
+}
+
 /// タグと印を除いた全項目。比較用。
 fn others(meta: &XmpMeta) -> Result<Vec<(String, String, XmpValue<String>)>, ()> {
     let mut meta = meta.clone();

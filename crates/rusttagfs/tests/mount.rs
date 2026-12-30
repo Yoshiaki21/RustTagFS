@@ -133,7 +133,7 @@ fn 危険な組み合わせは拒否する() {
     e.mount();
     let other = e.dir.path().join("other");
     fs::create_dir(&other).unwrap();
-    assert!(e.fails(&e.src(""), &other).contains("既にマウントされています"));
+    assert!(e.fails(&e.src(""), &other).contains("既に使われています"));
     e.stop("-TERM");
     // 止めた後は、もう一度起動できる
     e.mount();

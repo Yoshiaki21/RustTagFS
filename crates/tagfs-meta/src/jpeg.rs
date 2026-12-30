@@ -18,6 +18,7 @@ impl Container for Jpeg {
         // XMP がなければ、先頭に並ぶ JFIF と Exif の後ろに入れる
         let mut xmp_at = 2..2;
         let mut leading = true;
+        let mut exif = 0;
         loop {
             let [ff, marker] = src.array(at)?;
             if ff != 0xFF {
@@ -52,8 +53,11 @@ impl Container for Jpeg {
             }
             let (data, data_len) = (at + 4, len - 2);
             match marker {
-                0xE1 if data_len > XMP.len() as u64 => {
+                0xE1 if data_len > 5 => {
                     let segment = src.vec(data, data_len)?;
+                    if segment.starts_with(b"Exif\0") {
+                        exif += data_len;
+                    }
                     if leading && segment.starts_with(b"Exif\0") {
                         xmp_at = next..next;
                     } else {
@@ -110,6 +114,7 @@ impl Container for Jpeg {
             // EOI があるかは、取り込むときだけ `check` で調べる
             complete: true,
             texts: Vec::new(),
+            exif,
             xmp: packets,
             xmp_kind,
             xmp_at,

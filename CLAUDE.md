@@ -66,6 +66,7 @@
 | ファイルの差し替え（直接書き込みと ExifTool の選択） / 常駐 ExifTool | `crates/tagfs-meta/src/{write,exiftool}.rs` |
 | テスト画像の生成（feature `testimg`） | `crates/tagfs-meta/src/testimg.rs` |
 | 起動時間の計測 | `crates/tagfs-core/examples/scan_bench.rs` |
+| 移行（計画・実行・検証） / 画面・対応表・CSV | `crates/tagfs-core/src/migrate.rs`、`crates/rusttagfs/src/migrate.rs` |
 | 似た画像の判定 | `crates/tagfs-similar/` |
 | 仮想フォルダの見え方（一覧・検索・属性） | `crates/tagfs-core/src/view.rs` |
 | FUSE の呼び出しの受け口（引数とエラーの変換だけ）、カーネルへの通知 / マウントの設定 | `crates/tagfs-fuse/src/{fs,lib}.rs` |
@@ -75,8 +76,8 @@
 | コマンド、二重起動の防止、終了の合図 / DB・設定・ログの置き場所 | `crates/rusttagfs/src/{mount,paths}.rs` |
 | 設定の項目 / 見本 / 書くログの選び方 | `crates/rusttagfs/src/config.rs`、`docs/config.toml`、`crates/rusttagfs/src/log.rs` |
 | systemd ユーザーサービスの例 / 使い方と実測値 | `docs/rusttagfs.service`、`README.md` |
-| 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 監視と設定 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,watch,common/mod}.rs` |
-| 一覧 / タグ操作と取り込みの速度の計測 | `tools/bench/{list.sh,ops.py}` |
+| 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 監視と設定 / 移行 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,watch,migrate,common/mod}.rs` |
+| 一覧 / タグ操作と取り込み / 移行の速度の計測 | `tools/bench/{list.sh,ops.py,migrate.sh}` |
 | Dolphin での手動確認の手順 | `docs/手動確認.md` |
 | 隔離したKDE環境で Dolphin を自動操作する | `tools/investigate/` |
 | CI | `.github/workflows/ci.yml` |
@@ -133,6 +134,9 @@
 
 移行と似た画像
 - `migrate` は現在のフォルダを読むだけ。既定は計画の表示のみで、`--apply` で実行し、最後に全画像を検証する
+- 対応表を作った回の `--apply` は断る（対応表を見ないまま実行しないため）。対応表の指定は、そのフォルダに直接入っている画像だけに効く
+- 途中の印（`.rusttagfs/migrating`、中身は計画の指紋）がある間はマウントせず、計画が変わっていたら再開しない（違う計画の画像が混ざるため）
+- 読めない画像は `.rusttagfs/unreadable/` へそのまま写す。検証は計画に頼らず、両方のファイルを読み直して比べる
 - `similar` は pHash → 画素の区画ごとの差（最大値）で判定する。自動では1枚も整理しない
 
 ### 5. よく使うコマンド

@@ -5,6 +5,8 @@ mod config;
 #[cfg(target_os = "linux")]
 mod log;
 #[cfg(target_os = "linux")]
+mod migrate;
+#[cfg(target_os = "linux")]
 mod mount;
 #[cfg(target_os = "linux")]
 mod paths;
@@ -13,6 +15,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+
 /// 画像に書かれたタグを、フォルダとして見せる
 #[derive(Parser)]
 #[command(version)]
@@ -36,6 +39,21 @@ enum Command {
         /// マウント先（空のフォルダ）
         mount_point: PathBuf,
     },
+    /// ジャンル別フォルダから、新しい元フォルダを作る（現在のフォルダは変更しない）
+    ///
+    /// 何も付けなければ計画を作るだけで、画像は写さない。対応表を直してから --apply で実行する。
+    Migrate {
+        /// 今のジャンル別フォルダ
+        current: PathBuf,
+        /// 新しい元フォルダ（空か、まだないフォルダ）
+        source: PathBuf,
+        /// 計画どおりに写し、最後に全画像を検証する。途中で止めても、同じコマンドで再開できる
+        #[arg(long)]
+        apply: bool,
+        /// 計画と対応表の置き場所（既定: 新しい元フォルダの名前に「-移行」を付けたフォルダ）
+        #[arg(long)]
+        work: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -58,6 +76,12 @@ fn run(args: Args) -> Result<ExitCode, String> {
     let _log = log::start(&paths::log_dir()?, config.log);
     let result = match args.command {
         Command::Mount { source, mount_point } => mount::run(&source, &mount_point, &config),
+        Command::Migrate {
+            current,
+            source,
+            apply,
+            work,
+        } => migrate::run(&current, &source, work.as_deref(), apply, &config),
     };
     // 端末とログファイルの両方に残す
     Ok(result.map_or_else(

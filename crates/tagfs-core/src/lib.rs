@@ -3,6 +3,7 @@
 mod db;
 mod index;
 mod library;
+pub mod migrate;
 mod names;
 mod ops;
 mod queue;

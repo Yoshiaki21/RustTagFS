@@ -5,6 +5,7 @@ use std::sync::{Arc, mpsc};
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+use tagfs_core::migrate::is_migrating;
 use tagfs_core::{Library, Watcher, Writers, backup_db};
 use tagfs_fuse::Mounted;
 use tracing::{error, info, warn};
@@ -14,6 +15,11 @@ use crate::paths;
 
 pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), String> {
     let (source, mount_point) = check(source, mount_point)?;
+    if is_migrating(&source) {
+        return Err(
+            "この元フォルダへの移行が終わっていません。migrate を --apply 付きでもう一度実行してください".into(),
+        );
+    }
     let data = paths::data_dir(&source)?;
     fs::create_dir_all(&data).map_err(|e| format!("{} を作れません: {e}", data.display()))?;
     // 終了するまで持ち続ける。プロセスが落ちればOSが外すので、残骸が次の起動を妨げない
@@ -118,7 +124,7 @@ pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), Str
 }
 
 /// 1行表示する。端末が閉じられていても、終了処理を止めない。
-fn say(mut out: impl Write, line: &str) {
+pub fn say(mut out: impl Write, line: &str) {
     let _ = writeln!(out, "{line}");
 }
 
@@ -145,7 +151,7 @@ fn check(source: &Path, mount_point: &Path) -> Result<(PathBuf, PathBuf), String
     Ok((source, mount_point))
 }
 
-fn lock(path: &Path) -> Result<File, String> {
+pub fn lock(path: &Path) -> Result<File, String> {
     let failed = |e: io::Error| format!("{} を使えません: {e}", path.display());
     let file = File::options()
         .create(true)
@@ -155,7 +161,7 @@ fn lock(path: &Path) -> Result<File, String> {
         .map_err(failed)?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err("この元フォルダは、既にマウントされています".into()),
+        Err(TryLockError::WouldBlock) => Err("この元フォルダは、既に使われています（マウント中か、移行中）".into()),
         Err(TryLockError::Error(e)) => Err(failed(e)),
     }
 }

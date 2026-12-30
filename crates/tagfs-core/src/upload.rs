@@ -1218,7 +1218,7 @@ fn is_empty(io: &Io) -> bool {
 }
 
 /// 置き場所へ移す。既にファイルがあれば、上書きせずに失敗する。
-fn place(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn place(from: &Path, to: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
         Ok(()) => fs::remove_file(from),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),

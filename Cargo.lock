@@ -890,6 +890,7 @@ dependencies = [
  "blake3",
  "clap",
  "jiff",
+ "libc",
  "notify",
  "serde",
  "signal-hook",
@@ -1074,6 +1075,7 @@ dependencies = [
 name = "tagfs-core"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "flate2",
  "jiff",
  "libc",
