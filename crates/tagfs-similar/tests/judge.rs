@@ -2,11 +2,11 @@
 #![allow(non_snake_case)]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use tagfs_meta::testimg::{jpeg_segment, png_chunk};
 use tagfs_similar::image::imageops::{self, FilterType};
-use tagfs_similar::image::{DynamicImage, Rgba, RgbaImage};
+use tagfs_similar::image::{Rgba, RgbaImage};
 use tagfs_similar::testimg::{Face, drawing, jpeg, png};
 use tagfs_similar::{DecodeError, Features, Limits, Picture, Pixels, candidates, compare, decode};
 
@@ -134,19 +134,22 @@ fn 向きを反映してから比べる() {
     assert_eq!(judge(&base, &turned), (true, true));
 }
 
-fn cjxl(from: &Path, to: &Path, args: &[&str]) {
-    let done = std::process::Command::new("cjxl")
-        .arg(from)
-        .arg(to)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
-}
-
 #[test]
 #[cfg(target_os = "linux")]
 fn JXLを展開できる() {
+    use std::path::Path;
+    use tagfs_similar::image::DynamicImage;
+
+    fn cjxl(from: &Path, to: &Path, args: &[&str]) {
+        let done = std::process::Command::new("cjxl")
+            .arg(from)
+            .arg(to)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    }
+
     let dir = Dir::new();
     let original = drawing(4, 640, 416, Face::Open);
     let source = dir.put("a.png", &png(&original.clone().into()));

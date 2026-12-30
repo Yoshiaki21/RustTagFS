@@ -1,0 +1,5 @@
+# 日本語版 Windows の MSVC は、UTF-8 のC/C++ソース（xmp_toolkit の expat など）を
+# コードページ932として読み違えて失敗する。MSVC 向けのビルドだけに効く
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "/utf-8"
+CXXFLAGS_x86_64_pc_windows_msvc = "/utf-8"
