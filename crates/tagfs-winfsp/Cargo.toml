@@ -13,7 +13,7 @@ workspace = true
 # 今は調査用の examples だけが使う。実装を始めるときに dependencies へ移す
 [target.'cfg(windows)'.dev-dependencies]
 winfsp.workspace = true
-windows = { version = "0.61", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

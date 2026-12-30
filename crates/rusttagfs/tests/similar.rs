@@ -1,5 +1,4 @@
 //! 似た画像の整理の結合テスト。生成した絵だけを使い、確認画面と同じ要求を送る。
-#![cfg(target_os = "linux")]
 
 mod common;
 
@@ -38,9 +37,7 @@ impl Drop for Screen {
 fn command(e: &Env, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_rusttagfs"));
     c.arg("similar").arg(e.src("")).args(args);
-    for v in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
-        c.env(v, e.dir.path().join("data"));
-    }
+    common::isolate(&mut c, &e.dir.path().join("data"));
     c
 }
 
@@ -52,7 +49,14 @@ fn scan(e: &Env) -> String {
 
 impl Screen {
     fn open(e: &Env) -> Self {
-        let mut child = command(e, &["--no-browser"]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut c = command(e, &["--no-browser"]);
+        // 合図がテスト自身に届かないように、グループを分ける
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut c,
+            windows::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP.0,
+        );
+        let mut child = c.stdout(Stdio::piped()).spawn().unwrap();
         let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
         let mut shown = String::new();
         let url = loop {
@@ -110,6 +114,21 @@ impl Screen {
             .collect()
     }
 
+    /// 端末から止めたときの合図を送る。
+    #[cfg(unix)]
+    fn interrupt(&self) {
+        let id = self.child.id().to_string();
+        assert!(Command::new("kill").args(["-INT", &id]).status().unwrap().success());
+    }
+
+    // 別のグループには Ctrl+C を送れないので、同じ扱いの Ctrl+Break を送る
+    #[cfg(windows)]
+    fn interrupt(&self) {
+        use windows::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+        // SAFETY: 数値を渡すだけ
+        unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.child.id()) }.unwrap();
+    }
+
     fn quit(mut self) {
         let path = format!("/{}/quit", self.token);
         assert_eq!(self.raw("POST", &path, &self.host, "null").0, 204);
@@ -150,7 +169,9 @@ fn tag(e: &Env, name: &str, tags: &[&str]) {
         backup: None,
         always_restore: false,
     };
-    Writer::new("exiftool").write(&e.src(name), &to).unwrap();
+    // 本体と同じく、正規化したパスを渡す
+    let path = e.src(name).canonicalize().unwrap();
+    Writer::new("exiftool").write(&path, &to).unwrap();
 }
 
 fn tags(path: &Path) -> Vec<String> {
@@ -231,6 +252,32 @@ fn 一枚を残すとタグを引き継ぐ() {
     assert_eq!(s.decide(&json!([choice(pair, "one", "大.png")])).len(), 1);
     s.quit();
     assert_eq!(scan(&e), "同じ画像: 0 組 / 要確認（差分の可能性）: 0 組\n");
+}
+
+#[test]
+fn 日本語の長いパスでも整理できる() {
+    let e = Env::deep();
+    e.write("海 🌊/大.png", &big(1, Face::Open));
+    e.write("海 🌊/小.jpg", &half(1));
+    tag(&e, "海 🌊/小.jpg", &["海"]);
+    let s = Screen::open(&e);
+    let pair = s.list(true)["pairs"][0].clone();
+    assert!(s.decide(&json!([choice(&pair, "one", "大.png")])).is_empty());
+    s.quit();
+    assert_eq!(tags(&e.src("海 🌊/大.png")), ["海"]);
+    assert_eq!(trash(&e).len(), 1);
+    let log = common::log(&e);
+    assert!(!log.contains("監視できません") && !log.contains(r"\\?\"), "{log}");
+}
+
+#[test]
+fn 端末から止めても正常に終わる() {
+    let e = Env::new();
+    e.write("大.png", &big(1, Face::Open));
+    e.write("小.jpg", &half(1));
+    let mut s = Screen::open(&e);
+    s.interrupt();
+    assert!(s.child.wait().unwrap().success());
 }
 
 #[test]
@@ -344,6 +391,7 @@ fn 確認画面を守る() {
     assert!(s.get(&format!("image/{big}?full=true")).starts_with(b"\x89PNG"));
     assert!(s.get(&format!("diff/{big}/{small}")).starts_with(b"\x89PNG"));
     // 使っている間は、マウントも2つ目の確認画面も断る
+    #[cfg(target_os = "linux")]
     assert!(e.fails(&e.src(""), &e.mnt("")).contains("既に使われています"));
     assert!(!command(&e, &["--scan-only"]).output().unwrap().status.success());
     s.quit();

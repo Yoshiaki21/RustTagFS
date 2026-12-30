@@ -9,24 +9,39 @@ use std::time::{Duration, Instant};
 
 pub struct Env {
     pub dir: tempfile::TempDir,
+    /// 元フォルダとマウント先を置く場所
+    pub root: PathBuf,
     pub child: Option<Child>,
 }
 
 impl Env {
     pub fn new() -> Self {
+        Self::under("")
+    }
+
+    /// 日本語を含み、Windows の通常の上限（260文字）を超える場所に置く。
+    pub fn deep() -> Self {
+        let e = Self::under(&["長い名前のフォルダ 🌊 その"; 20].join("/"));
+        assert!(e.root.to_string_lossy().encode_utf16().count() > 260);
+        e
+    }
+
+    fn under(place: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        for d in ["src", "mnt", "data"] {
-            fs::create_dir(dir.path().join(d)).unwrap();
+        let root = dir.path().join(place);
+        for d in ["src", "mnt"] {
+            fs::create_dir_all(root.join(d)).unwrap();
         }
-        Self { dir, child: None }
+        fs::create_dir(dir.path().join("data")).unwrap();
+        Self { dir, root, child: None }
     }
 
     pub fn src(&self, name: &str) -> PathBuf {
-        self.dir.path().join("src").join(name)
+        self.root.join("src").join(name)
     }
 
     pub fn mnt(&self, name: &str) -> PathBuf {
-        self.dir.path().join("mnt").join(name)
+        self.root.join("mnt").join(name)
     }
 
     pub fn write(&self, name: &str, data: &[u8]) {
@@ -36,12 +51,8 @@ impl Env {
 
     fn command(&self, source: &Path, mount: &Path) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_rusttagfs"));
-        c.arg("mount")
-            .arg(source)
-            .arg(mount)
-            .env("XDG_DATA_HOME", self.dir.path().join("data"))
-            .env("XDG_CONFIG_HOME", self.dir.path().join("data"))
-            .env("XDG_STATE_HOME", self.dir.path().join("data"));
+        c.arg("mount").arg(source).arg(mount);
+        isolate(&mut c, &self.dir.path().join("data"));
         c
     }
 
@@ -111,6 +122,19 @@ impl Drop for Env {
     }
 }
 
+/// 設定・DB・ログを、利用者のものではなく `data` に置かせる。
+pub fn isolate(c: &mut Command, data: &Path) {
+    for v in [
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ] {
+        c.env(v, data);
+    }
+}
+
 pub fn names(path: &Path) -> Vec<String> {
     let mut v: Vec<_> = fs::read_dir(path)
         .unwrap()
@@ -144,7 +168,10 @@ pub fn files(e: &Env, dir: &str) -> Vec<PathBuf> {
 
 /// ログファイルの中身。別のスレッドが書くので、終了した後に読むこと。
 pub fn log(e: &Env) -> String {
-    let dir = e.dir.path().join("data/rusttagfs");
+    let dir = e.dir.path().join(match cfg!(windows) {
+        true => "data/rusttagfs/logs",
+        false => "data/rusttagfs",
+    });
     let logs = names(&dir).into_iter().filter(|n| n.ends_with(".log"));
     logs.map(|n| fs::read_to_string(dir.join(n)).unwrap()).collect()
 }

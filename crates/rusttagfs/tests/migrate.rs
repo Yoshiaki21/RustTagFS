@@ -1,11 +1,9 @@
 //! 移行の結合テスト。現在のフォルダは、すべて生成した画像で作る。
-#![cfg(target_os = "linux")]
 
 mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,6 +11,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use common::{Env, names, until};
 use tagfs_meta::testimg::{jpeg, jpeg_segment, jpeg_xmp, jxl_codestream, jxl_container, png, png_chunk, png_xmp, xmp};
 use tagfs_meta::{body_hash, read_metadata};
+
+/// フォルダとしては作れるが、タグにはできない名前
+#[cfg(not(windows))]
+const BAD: &str = "a:b";
+#[cfg(windows)]
+const BAD: &str = "0123456789012345678901234567890123456789012345678901234567890123456789";
 
 struct Migrate {
     env: Env,
@@ -24,7 +28,7 @@ impl Migrate {
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.env.dir.path().join(name)
+        self.env.root.join(name)
     }
 
     fn old(&self, name: &str) -> PathBuf {
@@ -41,8 +45,14 @@ impl Migrate {
         let p = self.old(name);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, data).unwrap();
-        let time = UNIX_EPOCH + Duration::from_secs(day * 86400) + Duration::from_nanos(123_456_789);
-        fs::File::open(&p).unwrap().set_modified(time).unwrap();
+        // NTFS に合わせて、100ナノ秒単位にする
+        let time = UNIX_EPOCH + Duration::from_secs(day * 86400) + Duration::from_nanos(123_456_700);
+        fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
     }
 
     fn command(&self, apply: bool) -> Command {
@@ -51,9 +61,7 @@ impl Migrate {
         if apply {
             c.arg("--apply");
         }
-        for v in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
-            c.env(v, self.path("data"));
-        }
+        common::isolate(&mut c, &self.path("data"));
         c
     }
 
@@ -92,12 +100,19 @@ impl Migrate {
     }
 }
 
+/// 画面に出たもの。Windows のパスの区切りは `/` に直す。
 fn text(out: &Output) -> String {
-    String::from_utf8_lossy(&[&out.stdout[..], &out.stderr].concat()).into_owned()
+    let text = String::from_utf8_lossy(&[&out.stdout[..], &out.stderr].concat()).into_owned();
+    assert!(!text.contains(r"\\?\"), "{text}");
+    slashes(text)
+}
+
+fn slashes(text: String) -> String {
+    if cfg!(windows) { text.replace('\\', "/") } else { text }
 }
 
 /// フォルダの中身すべて。1バイトも変わっていないことを確かめるためのもの。
-fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime, u32)> {
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime, fs::Permissions)> {
     let mut out = BTreeMap::new();
     let mut left = vec![dir.to_owned()];
     while let Some(p) = left.pop() {
@@ -108,7 +123,7 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime, u32)> {
         } else {
             fs::read(&p).unwrap()
         };
-        out.insert(p, (data, m.modified().unwrap(), m.permissions().mode()));
+        out.insert(p, (data, m.modified().unwrap(), m.permissions()));
     }
     out
 }
@@ -149,7 +164,9 @@ fn 重複と入れ子と同名を含むフォルダを移行する() {
         &jpeg(9, 9, 5, 500, &[jpeg_xmp(&xmp(&["旅行", "山"], true, ""))]),
         5,
     );
-    fs::set_permissions(m.old("山/印.jpg"), fs::Permissions::from_mode(0o444)).unwrap();
+    let mut p = fs::metadata(m.old("山/印.jpg")).unwrap().permissions();
+    p.set_readonly(true);
+    fs::set_permissions(m.old("山/印.jpg"), p).unwrap();
     // アニメーションPNGは、同じ内容でもまとめない
     let animated = png(8, 8, 6, 100, &[png_chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0])]);
     m.put("動く/1.png", &animated, 6);
@@ -159,6 +176,8 @@ fn 重複と入れ子と同名を含むフォルダを移行する() {
     let cut = jpeg(8, 8, 7, 500, &[]);
     m.put("山/切れ.jpg", &cut[..cut.len() - 2], 7);
     m.put("山/メモ.txt", b"memo", 7);
+    // Windows では、リンクを作るのに特別な権限がいる
+    #[cfg(unix)]
     std::os::unix::fs::symlink("b.jpg", m.old("海/リンク.jpg")).unwrap();
     let before = snapshot(&m.old(""));
 
@@ -170,7 +189,7 @@ fn 重複と入れ子と同名を含むフォルダを移行する() {
     assert!(shown.contains("山/壊れ.png: "), "{shown}");
     assert!(shown.contains(".txt（対象外の種類）: 1 件"), "{shown}");
     assert_eq!(names(&m.new_dir("")), Vec::<String>::new());
-    let csv = |n: &str| fs::read_to_string(m.work(n)).unwrap();
+    let csv = |n: &str| slashes(fs::read_to_string(m.work(n)).unwrap());
     assert!(csv("画像.csv").contains("\"風景/a.png\",\"a.png\",\"海, 夕日, 風景\",\"まとめる\""));
     assert!(csv("捨てるタグ.csv").contains("\"海/夕日/別名.png\",\"捨てる\""));
     assert!(csv("問題のあるファイル.csv").contains("\"山/切れ.jpg\",\"問題あり\""));
@@ -199,7 +218,7 @@ fn 重複と入れ子と同名を含むフォルダを移行する() {
     assert_eq!(time(m.new_dir("a.png")), time(m.old("海/a.png")));
     assert_eq!(
         read_metadata(&m.new_dir("a.png")).unwrap().image_date,
-        Some(9 * 86_400_000_000_000 + 123_456_789)
+        Some(9 * 86_400_000_000_000 + 123_456_700)
     );
     // 画像に記録済みの日付は変えない
     assert_eq!(
@@ -215,11 +234,37 @@ fn 重複と入れ子と同名を含むフォルダを移行する() {
     assert!(m.fails(true).contains("もう終わっています"));
 
     // できたものをマウントして使える
-    let mut e = m.env;
-    e.mount();
-    assert_eq!(names(&e.mnt("タグあり/海")), ["a.png", "b (2).jpg"]);
-    assert_eq!(names(&e.mnt("タグなし")), ["直下.jxl"]);
-    e.stop("-TERM");
+    #[cfg(target_os = "linux")]
+    {
+        let mut e = m.env;
+        e.mount();
+        assert_eq!(names(&e.mnt("タグあり/海")), ["a.png", "b (2).jpg"]);
+        assert_eq!(names(&e.mnt("タグなし")), ["直下.jxl"]);
+        e.stop("-TERM");
+    }
+}
+
+#[test]
+fn 日本語の長いパスでも移行できる() {
+    let m = Migrate { env: Env::deep() };
+    m.put("風景/海 🌊/a.png", &simple(1), 1);
+    // XMP が2つある画像は、ExifTool で書く
+    let packet = xmp(&["古い"], false, "");
+    m.put(
+        "風景/二つ.jpg",
+        &jpeg(640, 480, 2, 5000, &[jpeg_xmp(&packet), jpeg_xmp(&packet)]),
+        2,
+    );
+    m.put("風景/壊れ.png", b"broken", 3);
+    let before = snapshot(&m.old(""));
+    m.ok(false);
+    let shown = m.ok(true);
+    assert!(shown.contains("検証: 3 枚中 3 枚が合格"), "{shown}");
+    assert_eq!(
+        m.result(),
+        tags(&[("a.png", &["風景", "海 🌊"]), ("二つ.jpg", &["風景"])])
+    );
+    assert_eq!(snapshot(&m.old("")), before);
 }
 
 #[test]
@@ -310,15 +355,15 @@ fn 対応表の指定() {
 #[test]
 fn 実行できない計画は始めない() {
     let m = Migrate::new();
-    m.put("a:b/1.png", &simple(1), 1);
+    m.put(&format!("{BAD}/1.png"), &simple(1), 1);
     m.put("タグなし/2.png", &simple(2), 1);
     let shown = m.ok(false);
-    assert!(shown.contains("a:b をタグにできません"), "{shown}");
+    assert!(shown.contains(&format!("{BAD} をタグにできません")), "{shown}");
     assert!(shown.contains("タグなし をタグにできません"), "{shown}");
     assert!(m.fails(true).contains("実行しません"));
-    m.map("[folders]\n'a:b' = 'al'\n");
+    m.map(&format!("[folders]\n'{BAD}' = 'al'\n"));
     assert!(m.fails(true).contains("対応表.toml に誤りがあります"));
-    m.map("[folders]\n'a:b' = ['a-b']\n'タグなし' = []\n");
+    m.map(&format!("[folders]\n'{BAD}' = ['a-b']\n'タグなし' = []\n"));
     // 空でないフォルダには書かない
     fs::write(m.new_dir("既にある.txt"), "x").unwrap();
     assert!(m.fails(true).contains("空ではありません"));
@@ -336,6 +381,17 @@ fn 対応表を確かめる前と空き容量が足りないときは始めな�
     // 中身のない巨大なファイル。長さ0の箱は、ファイルの最後まで続く
     let code = [&[0, 0, 0, 0][..], b"jxlc", &jxl_codestream(1, 100)].concat();
     m.put("a/巨大.jxl", &jxl_container(&[code]), 1);
+    // Windows では、先に印を付けないと実際に容量を取ろうとする
+    #[cfg(windows)]
+    assert!(
+        Command::new("fsutil")
+            .args(["sparse", "setflag"])
+            .arg(m.old("a/巨大.jxl"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     fs::File::options()
         .write(true)
         .open(m.old("a/巨大.jxl"))
@@ -352,11 +408,8 @@ fn 場所が重なる指定は拒否する() {
     m.put("a/1.png", &simple(1), 1);
     let run = |new: &Path, work: Option<&Path>| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_rusttagfs"));
-        c.arg("migrate")
-            .arg(m.old(""))
-            .arg(new)
-            .env("XDG_CONFIG_HOME", m.path("data"));
-        c.env("XDG_STATE_HOME", m.path("data"));
+        c.arg("migrate").arg(m.old("")).arg(new);
+        common::isolate(&mut c, &m.path("data"));
         work.map(|w| c.arg("--work").arg(w));
         let out = c.output().unwrap();
         assert!(!out.status.success());
@@ -372,6 +425,7 @@ fn 場所が重なる指定は拒否する() {
 #[test]
 fn 途中で止めても続きから再開できる() {
     const COUNT: u64 = 400;
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut m = Migrate::new();
     for i in 0..COUNT {
         m.put(&format!("a/{i}.png"), &png(64, 64, i, 4096, &[]), i);
@@ -389,9 +443,11 @@ fn 途中で止めても続きから再開できる() {
     child.wait().unwrap();
     assert!(copied() < COUNT as usize, "止める前に終わった");
     // 書きかけのものが残っていても、画像としては残らない
-    fs::write(m.new_dir(".rusttagfs-tmp-move-0.png"), "書きかけ").unwrap();
+    // 本物の番号は使わない。置いた直後に止まると、写し終えた画像と同じ実体のことがあるため
+    fs::write(m.new_dir(".rusttagfs-tmp-move-9999.png"), "書きかけ").unwrap();
 
     // 途中のものはマウントできない
+    #[cfg(target_os = "linux")]
     assert!(
         m.env
             .fails(&m.new_dir(""), &m.env.mnt(""))
@@ -413,8 +469,11 @@ fn 途中で止めても続きから再開できる() {
     assert!(done.iter().filter(|(p, _)| image(p)).all(|(p, v)| after[p] == *v));
     assert_eq!(m.result().len(), COUNT as usize);
     assert!(!names(&m.new_dir("")).iter().any(|n| n.contains("tmp")));
-    m.env.mount();
-    m.env.stop("-TERM");
+    #[cfg(target_os = "linux")]
+    {
+        m.env.mount();
+        m.env.stop("-TERM");
+    }
 }
 
 #[test]

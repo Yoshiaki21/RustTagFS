@@ -12,8 +12,9 @@ use tagfs_meta::Writer;
 use tracing::info;
 
 use crate::config::Config;
-use crate::mount::{lock, say};
+use crate::open::{lock, say};
 use crate::progress::progress;
+use crate::{paths, system};
 
 const MAP: &str = "対応表.toml";
 /// 画面に出す行数の上限。残りはCSVで見る
@@ -32,7 +33,8 @@ pub fn run(current: &Path, source: &Path, work: Option<&Path>, apply: bool, conf
         }
     };
     for (a, b) in [(&current, &source), (&current, &work), (&source, &work)] {
-        if a.starts_with(b) || b.starts_with(a) {
+        let (x, y) = (paths::key(a), paths::key(b));
+        if x.starts_with(&y) || y.starts_with(&x) {
             return Err(format!(
                 "{} と {} は、互いに含まない別の場所にしてください",
                 a.display(),
@@ -136,8 +138,14 @@ pub fn run(current: &Path, source: &Path, work: Option<&Path>, apply: bool, conf
     migrate::end(&source).map_err(|e| format!("終わりの印を付けられません: {e}"))?;
     info!(target: "operation", "移行しました: {} → {}（{} 枚）", current.display(), source.display(), plan.outputs.len());
     line("移行が終わりました。現在のフォルダは変更していません。");
+    #[cfg(not(windows))]
     line(&format!(
         "使うには: rusttagfs mount '{}' <マウント先>",
+        source.display()
+    ));
+    #[cfg(windows)]
+    line(&format!(
+        "使うには: rusttagfs mount \"{}\" <ドライブ文字>",
         source.display()
     ));
     Ok(())
@@ -189,23 +197,12 @@ fn size(bytes: u64) -> String {
 
 /// これから作るフォルダの場所の空き容量。
 fn free_space(path: &Path) -> Result<u64, String> {
-    use std::os::unix::ffi::OsStrExt;
     let dir = if path.exists() {
         path
     } else {
         path.parent().unwrap_or(path)
     };
-    let failed = |e: io::Error| format!("{} の空き容量を調べられません: {e}", dir.display());
-    let text = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|e| failed(e.into()))?;
-    let mut out = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: text は NUL で終わり、out は statvfs 1つ分の書き込み先。成功したときだけ初期化済みとして読む
-    let s = unsafe {
-        if libc::statvfs(text.as_ptr(), out.as_mut_ptr()) != 0 {
-            return Err(failed(io::Error::last_os_error()));
-        }
-        out.assume_init()
-    };
-    Ok(s.f_bavail * s.f_frsize)
+    system::free_space(dir).map_err(|e| format!("{} の空き容量を調べられません: {e}", dir.display()))
 }
 
 fn tag_text(tags: &[String]) -> String {

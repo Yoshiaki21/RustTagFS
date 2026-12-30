@@ -1,17 +1,19 @@
 //! ログの出力先と、書くものの選び方。
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
 use tracing::{Level, Metadata};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::{Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::config::Log;
+use crate::paths::plain;
 
 /// 残しておくログファイルの数（1日1つ）
 const FILES: usize = 14;
@@ -31,7 +33,7 @@ pub fn start(dir: &Path, log: Log) -> Option<WorkerGuard> {
         Ok(f) => {
             let (writer, guard) = tracing_appender::non_blocking(f);
             let lines = fmt::layer()
-                .with_writer(writer)
+                .with_writer(Plain(writer))
                 .with_ansi(false)
                 .with_target(false)
                 .with_timer(LocalTime);
@@ -44,7 +46,7 @@ pub fn start(dir: &Path, log: Log) -> Option<WorkerGuard> {
         Err(e) => (None, None, Some(e)),
     };
     let screen = fmt::layer()
-        .with_writer(io::stderr)
+        .with_writer(Plain(io::stderr))
         .with_ansi(io::stderr().is_terminal())
         .with_target(false)
         .with_timer(LocalTime)
@@ -73,6 +75,28 @@ fn choose(target: &str, level: Level, log: Log) -> bool {
         "exiftool" => log.exiftool && level <= Level::INFO,
         "operation" => level <= if log.operations { Level::DEBUG } else { Level::INFO },
         _ => level <= Level::INFO,
+    }
+}
+
+/// パスを見やすい形に直して書く。1回の呼び出しに、1件の記録がまとめて来る。
+struct Plain<W>(W);
+
+impl<'a, M: MakeWriter<'a>> MakeWriter<'a> for Plain<M> {
+    type Writer = Plain<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        Plain(self.0.make_writer())
+    }
+}
+
+impl<W: Write> Write for Plain<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.write_all(plain(&String::from_utf8_lossy(data)).as_bytes())?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 

@@ -1,10 +1,11 @@
 # RustTagFS の設定の見本。書いてある値は初期値。
-# ~/.config/rusttagfs/config.toml に置く。変えない項目は書かなくてよい。
+# ~/.config/rusttagfs/config.toml に置く（Windows では %APPDATA%\rusttagfs\config.toml）。
+# 変えない項目は書かなくてよい。
 
 # ExifTool の場所。直接書けない構造の画像にだけ使う
 exiftool = "exiftool"
 
-# ログファイル（~/.local/state/rusttagfs/）に書くもの
+# ログファイル（~/.local/state/rusttagfs/、Windows では %LOCALAPPDATA%\rusttagfs\logs\）に書くもの
 [log]
 # 重複をまとめたこと
 duplicates = true

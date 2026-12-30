@@ -1,4 +1,4 @@
-//! 設定ファイル（`~/.config/rusttagfs/config.toml`）。
+//! 設定ファイル（置き場所は `paths.rs`）。
 
 use std::fs;
 use std::io;

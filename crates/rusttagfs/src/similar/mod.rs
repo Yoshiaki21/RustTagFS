@@ -13,7 +13,7 @@ use tagfs_similar::{DecodeError, Features, Limits, Picture, compare, decode};
 use tracing::{error, info, warn};
 
 use crate::config::Config;
-use crate::mount::{open_library, say};
+use crate::open::{open_library, say};
 use crate::progress::progress;
 
 /// 一度に展開しておく画素数の上限。1画素3バイトで、約2GBになる

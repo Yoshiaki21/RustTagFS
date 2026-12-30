@@ -77,7 +77,8 @@
 | 開いたままの Dolphin の表示を更新させる | `crates/tagfs-fuse/src/refresh.rs` |
 | inode 番号の決め方 | `crates/tagfs-fuse/src/ino.rs` |
 | 呼び出しを記録する調査用FUSE | `crates/tagfs-fuse/examples/probe.rs` |
-| コマンド、二重起動の防止、終了の合図 / DB・設定・ログの置き場所 | `crates/rusttagfs/src/{mount,paths}.rs` |
+| `mount` コマンド / 元フォルダを開く・二重起動の防止 / DB・設定・ログの置き場所とパスの見せ方 | `crates/rusttagfs/src/{mount,open,paths}.rs` |
+| OSごとに違う機能（空き容量・ブラウザ・終了の合図） | `crates/rusttagfs/src/system.rs` |
 | 設定の項目 / 見本 / 書くログの選び方 | `crates/rusttagfs/src/config.rs`、`docs/config.toml`、`crates/rusttagfs/src/log.rs` |
 | systemd ユーザーサービスの例 / 使い方と実測値 | `docs/rusttagfs.service`、`README.md` |
 | 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 監視と設定 / 移行 / 似た画像 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,watch,migrate,similar,common/mod}.rs` |
@@ -186,6 +187,7 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 - 元フォルダの画像が0枚になったら、ドライブ未接続とみなして起動しない（DBの記録を守るため）。読めない場所があるときも記録を消さない
 - Windows で画像を差し替えるときは `tagfs_meta::replace` を使う。`tempfile` の `persist` は、誰かが開いているだけで失敗する。読み取り専用の画像は `fs::rename` でも差し替えられない
 - Windows では、日時の変更と fsync に書き込み用のハンドルがいる。読み取り専用で開くと拒否される
+- Windows の内部のパスは、正規化した `\\?\` 付きのまま使う（260文字を超えるパスのため）。画面とログに出すときだけ `paths::plain` で外す
 - `.ps1` は BOM 付き UTF-8 で保存する（Windows PowerShell 5.1 が日本語を読み違えるため）。変数名は大文字小文字を区別しない
 - 現行版の不具合（指示書13章）を引き継がない
 

@@ -3,7 +3,6 @@
 use std::collections::VecDeque;
 use std::io::{Cursor, stderr, stdout};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -15,8 +14,6 @@ use axum::routing::{get, post};
 use axum::{Json, body::Body};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-use signal_hook::iterator::Signals;
 use tagfs_core::{ImageId, Library};
 use tagfs_meta::metadata_amount;
 use tagfs_similar::image::codecs::jpeg::JpegEncoder;
@@ -27,7 +24,8 @@ use tokio::sync::{Notify, Semaphore};
 use tracing::{info, warn};
 
 use super::{Pair, locked};
-use crate::mount::say;
+use crate::open::say;
+use crate::system::{Stop, open_browser};
 
 /// 1ページに出す組の数。「まとめて実行」は、このページに見えている組だけに効く
 const PAGE: usize = 20;
@@ -74,10 +72,10 @@ pub fn serve(library: Arc<Library>, pairs: Vec<Pair>, limits: Limits, browser: b
             decoding: Semaphore::new(8),
             quit: Notify::new(),
         });
-        let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(|e| format!("合図を受け取れません: {e}"))?;
+        let mut signals = Stop::new().map_err(|e| format!("合図を受け取れません: {e}"))?;
         let stopping = app.clone();
         std::thread::spawn(move || {
-            if signals.forever().next().is_some() {
+            if signals.wait() {
                 stopping.quit.notify_one();
             }
         });
@@ -94,8 +92,8 @@ pub fn serve(library: Arc<Library>, pairs: Vec<Pair>, limits: Limits, browser: b
             .with_state(app.clone());
         say(stdout(), &format!("確認画面: {url}"));
         say(stdout(), "終わるには、画面の「終了」か Ctrl+C を押してください");
-        if browser {
-            open_browser(&url);
+        if browser && let Err(e) = open_browser(&url) {
+            say(stderr(), &format!("ブラウザを開けません。上のURLを開いてください: {e}"));
         }
         let stop = async move { app.quit.notified().await };
         axum::serve(listener, routes)
@@ -103,20 +101,6 @@ pub fn serve(library: Arc<Library>, pairs: Vec<Pair>, limits: Limits, browser: b
             .await
             .map_err(|e| format!("確認画面が異常終了しました: {e}"))
     })
-}
-
-fn open_browser(url: &str) {
-    let started = Command::new("xdg-open")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    match started {
-        // 終わりを待たないと、終了したプロセスが残り続ける
-        Ok(mut child) => _ = std::thread::spawn(move || child.wait()),
-        Err(e) => say(stderr(), &format!("ブラウザを開けません。上のURLを開いてください: {e}")),
-    }
 }
 
 /// トークンと宛先を確かめる。宛先も見るのは、別のサイトがこの番地に別名を付けて呼ぶのを防ぐため。

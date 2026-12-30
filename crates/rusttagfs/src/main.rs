@@ -1,19 +1,15 @@
 //! RustTagFS の実行ファイル。
 
-#[cfg(target_os = "linux")]
 mod config;
-#[cfg(target_os = "linux")]
 mod log;
-#[cfg(target_os = "linux")]
 mod migrate;
 #[cfg(target_os = "linux")]
 mod mount;
-#[cfg(target_os = "linux")]
+mod open;
 mod paths;
-#[cfg(target_os = "linux")]
 mod progress;
-#[cfg(target_os = "linux")]
 mod similar;
+mod system;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,7 +20,8 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// 設定ファイル（既定: ~/.config/rusttagfs/config.toml）
+    #[cfg_attr(not(windows), doc = "設定ファイル（既定: ~/.config/rusttagfs/config.toml）")]
+    #[cfg_attr(windows, doc = r"設定ファイル（既定: %APPDATA%\rusttagfs\config.toml）")]
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// ExifTool の場所。設定ファイルより優先する
@@ -81,7 +78,6 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn run(args: Args) -> Result<ExitCode, String> {
     let mut config = config::Config::load(args.config.as_deref(), &paths::config_file()?)?;
     if let Some(p) = args.exiftool {
@@ -90,7 +86,10 @@ fn run(args: Args) -> Result<ExitCode, String> {
     // 終わるまで持ち続ける。破棄すると、残りのログを書いて閉じる
     let _log = log::start(&paths::log_dir()?, config.log);
     let result = match args.command {
+        #[cfg(target_os = "linux")]
         Command::Mount { source, mount_point } => mount::run(&source, &mount_point, &config),
+        #[cfg(not(target_os = "linux"))]
+        Command::Mount { .. } => Err("このOSでは、まだマウントできません".into()),
         Command::Migrate {
             current,
             source,
@@ -111,9 +110,4 @@ fn run(args: Args) -> Result<ExitCode, String> {
         },
         |()| ExitCode::SUCCESS,
     ))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn run(_args: Args) -> Result<ExitCode, String> {
-    Err("このOSにはまだ対応していません".into())
 }
