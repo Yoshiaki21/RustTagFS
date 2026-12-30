@@ -9,3 +9,17 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+flate2.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+tagfs-meta.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+tagfs-meta = { workspace = true, features = ["testimg"] }
+tempfile.workspace = true

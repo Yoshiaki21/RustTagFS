@@ -1,0 +1,303 @@
+//! DB。タグの最新の状態を持つ。
+//!
+//! タグ操作では、ファイルより先にここへ記録する。`pending_writes` にある画像は、
+//! ファイルへの書き込みがまだ済んでおらず、DBのタグを正とする（docs/決定事項.md）。
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use tagfs_meta::{Format, ImageInfo};
+
+use crate::index::{Image, ImageId, TagId};
+use crate::{Error, Result, TagName};
+
+const VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE images (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,      -- 元フォルダからの相対パス（区切りは /）
+    name TEXT NOT NULL UNIQUE,      -- 仮想フォルダでの名前
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,         -- ナノ秒
+    image_date INTEGER,             -- ナノ秒
+    managed INTEGER NOT NULL,
+    format TEXT, width INTEGER, height INTEGER, body_len INTEGER,  -- 読めない画像では NULL
+    body_hash BLOB                  -- 必要になってから計算する
+);
+CREATE INDEX images_body ON images (format, width, height, body_len);
+CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE);
+CREATE TABLE image_tags (
+    image_id INTEGER NOT NULL REFERENCES images (id) ON DELETE CASCADE,
+    tag_id INTEGER NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (image_id, tag_id)
+) WITHOUT ROWID;
+CREATE INDEX image_tags_tag ON image_tags (tag_id);
+-- 規則に合わず、フォルダとして見せないタグ。画像からは消さない
+CREATE TABLE other_tags (
+    image_id INTEGER NOT NULL REFERENCES images (id) ON DELETE CASCADE,
+    value TEXT NOT NULL,
+    PRIMARY KEY (image_id, value)
+) WITHOUT ROWID;
+-- 編集で消えたときに書き戻すための控え。大きいので表を分ける
+CREATE TABLE image_xmp (image_id INTEGER PRIMARY KEY REFERENCES images (id) ON DELETE CASCADE, data BLOB NOT NULL);
+-- ファイルへの書き込み待ち
+CREATE TABLE pending_writes (image_id INTEGER PRIMARY KEY REFERENCES images (id) ON DELETE CASCADE);
+";
+
+/// DBに書く画像1枚分。
+pub(crate) struct Record {
+    pub image: Image,
+    pub managed: bool,
+    pub info: Option<ImageInfo>,
+    /// `None` なら前の記録を残す
+    pub other_tags: Option<Vec<String>>,
+    /// `None` なら前の控えを残す
+    pub xmp: Option<Vec<u8>>,
+}
+
+/// 起動時に読むもの。XMP の控えとハッシュは読まない。
+#[derive(Default)]
+pub(crate) struct Loaded {
+    pub tags: Vec<(TagId, String, String)>,
+    pub images: HashMap<ImageId, Image>,
+    pub pending: HashSet<ImageId>,
+}
+
+pub struct Db {
+    conn: Connection,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::prepare(Connection::open(path)?)
+    }
+
+    fn prepare(mut conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // 応答した時点でディスクに届いているようにする。タグの最新の状態はDBにしかないため
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        match version {
+            VERSION => {}
+            0 => {
+                let tx = conn.transaction()?;
+                tx.execute_batch(SCHEMA)?;
+                tx.pragma_update(None, "user_version", VERSION)?;
+                tx.commit()?;
+            }
+            v => return Err(Error::NewerDb(v)),
+        }
+        Ok(Self { conn })
+    }
+
+    pub(crate) fn load(&self) -> Result<Loaded> {
+        let mut out = Loaded::default();
+        let mut q = self.conn.prepare("SELECT id, name, key FROM tags")?;
+        for row in q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+            out.tags.push(row?);
+        }
+        let mut q = self
+            .conn
+            .prepare("SELECT id, path, name, size, mtime, image_date FROM images")?;
+        let rows = q.query_map([], |r| {
+            let image = Image {
+                path: PathBuf::from(r.get::<_, String>(1)?),
+                name: r.get::<_, String>(2)?.into(),
+                size: r.get(3)?,
+                mtime: r.get(4)?,
+                image_date: r.get(5)?,
+                tags: Vec::new(),
+                has_other_tags: false,
+            };
+            Ok((r.get(0)?, image))
+        })?;
+        for row in rows {
+            let (id, image) = row?;
+            out.images.insert(id, image);
+        }
+        let mut q = self
+            .conn
+            .prepare("SELECT image_id, tag_id FROM image_tags ORDER BY image_id, position")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            if let Some(i) = out.images.get_mut(&r.get(0)?) {
+                i.tags.push(r.get(1)?);
+            }
+        }
+        let mut q = self.conn.prepare("SELECT DISTINCT image_id FROM other_tags")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            if let Some(i) = out.images.get_mut(&r.get(0)?) {
+                i.has_other_tags = true;
+            }
+        }
+        let mut q = self.conn.prepare("SELECT image_id FROM pending_writes")?;
+        out.pending = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(out)
+    }
+
+    pub(crate) fn transaction(&mut self) -> Result<Tx<'_>> {
+        Ok(Tx(self.conn.transaction()?))
+    }
+
+    /// 控えてある XMP 全体。
+    pub fn xmp(&self, id: ImageId) -> Result<Option<Vec<u8>>> {
+        let data: Option<Vec<u8>> = self
+            .conn
+            .query_row("SELECT data FROM image_xmp WHERE image_id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        let unzip = |d: Vec<u8>| {
+            let mut out = Vec::new();
+            ZlibDecoder::new(&d[..]).read_to_end(&mut out).map(|_| out)
+        };
+        Ok(data.map(unzip).transpose()?)
+    }
+
+    /// 画像情報。読めなかった画像では `None`。
+    pub fn info(&self, id: ImageId) -> Result<Option<ImageInfo>> {
+        let sql = "SELECT format, width, height, body_len FROM images WHERE id = ?1 AND format IS NOT NULL";
+        let row = self.conn.query_row(sql, [id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        });
+        Ok(row.optional()?.and_then(|(f, width, height, body_len)| {
+            Some(ImageInfo {
+                format: Format::parse_str(&f)?,
+                width,
+                height,
+                body_len,
+            })
+        }))
+    }
+}
+
+/// まとめて確定する変更。`commit` しなければ何も変わらない。
+pub(crate) struct Tx<'a>(Transaction<'a>);
+
+impl Tx<'_> {
+    /// タグの番号。なければ登録する。2つ目の値は、新しく登録したか。
+    pub fn tag(&self, name: &TagName) -> Result<(TagId, bool)> {
+        let key = name.key();
+        let mut find = self.0.prepare_cached("SELECT id FROM tags WHERE key = ?1")?;
+        if let Some(id) = find.query_row([&key], |r| r.get(0)).optional()? {
+            return Ok((id, false));
+        }
+        self.0
+            .prepare_cached("INSERT INTO tags (name, key) VALUES (?1, ?2)")?
+            .execute([name.as_str(), &key])?;
+        Ok((self.0.last_insert_rowid(), true))
+    }
+
+    /// 画像を追加（`id` が `None`）または更新する。ハッシュは古くなるので消す。
+    pub fn put(&self, id: Option<ImageId>, r: &Record) -> Result<ImageId> {
+        let i = &r.image;
+        let mut q = self.0.prepare_cached(
+            "INSERT INTO images (id, path, name, size, mtime, image_date, managed, format, width, height, body_len)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT (id) DO UPDATE SET path = excluded.path, name = excluded.name, size = excluded.size,
+                 mtime = excluded.mtime, image_date = excluded.image_date, managed = excluded.managed,
+                 format = excluded.format, width = excluded.width, height = excluded.height,
+                 body_len = excluded.body_len, body_hash = NULL",
+        )?;
+        q.execute(params![
+            id,
+            db_path(&i.path),
+            &*i.name,
+            i.size,
+            i.mtime,
+            i.image_date,
+            r.managed,
+            r.info.map(|x| x.format.as_str()),
+            r.info.map(|x| x.width),
+            r.info.map(|x| x.height),
+            r.info.map(|x| x.body_len),
+        ])?;
+        let id = id.unwrap_or_else(|| self.0.last_insert_rowid());
+        self.set_tags(id, &i.tags)?;
+        if let Some(others) = &r.other_tags {
+            self.0
+                .prepare_cached("DELETE FROM other_tags WHERE image_id = ?1")?
+                .execute([id])?;
+            for v in others {
+                self.0
+                    .prepare_cached("INSERT OR IGNORE INTO other_tags VALUES (?1, ?2)")?
+                    .execute(params![id, v])?;
+            }
+        }
+        if let Some(xmp) = &r.xmp {
+            let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
+            z.write_all(xmp)?;
+            let data = z.finish()?;
+            self.0
+                .prepare_cached("INSERT OR REPLACE INTO image_xmp VALUES (?1, ?2)")?
+                .execute(params![id, data])?;
+        }
+        Ok(id)
+    }
+
+    fn set_tags(&self, id: ImageId, tags: &[TagId]) -> Result<()> {
+        self.0
+            .prepare_cached("DELETE FROM image_tags WHERE image_id = ?1")?
+            .execute([id])?;
+        let mut q = self.0.prepare_cached("INSERT INTO image_tags VALUES (?1, ?2, ?3)")?;
+        for (n, tag) in tags.iter().enumerate() {
+            q.execute(params![id, tag, n as i64])?;
+        }
+        Ok(())
+    }
+
+    /// 中身が同じまま場所だけが変わった画像。
+    pub fn moved(&self, id: ImageId, path: &Path, name: &str) -> Result<()> {
+        let mut q = self
+            .0
+            .prepare_cached("UPDATE images SET path = ?2, name = ?3 WHERE id = ?1")?;
+        q.execute(params![id, db_path(path), name])?;
+        Ok(())
+    }
+
+    /// 使われている表示名のすべて。
+    pub fn names(&self) -> Result<HashSet<String>> {
+        let mut q = self.0.prepare("SELECT name FROM images")?;
+        Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 名前とパスを、ほかと重ならない仮の値にする。続けて `moved` を呼ぶこと。
+    pub fn park(&self, id: ImageId) -> Result<()> {
+        let mut q = self
+            .0
+            .prepare_cached("UPDATE images SET path = '/' || id, name = '/' || id WHERE id = ?1")?;
+        q.execute([id])?;
+        Ok(())
+    }
+
+    pub fn remove(&self, id: ImageId) -> Result<()> {
+        self.0
+            .prepare_cached("DELETE FROM images WHERE id = ?1")?
+            .execute([id])?;
+        Ok(())
+    }
+
+    /// ファイルへの書き込み待ちにする。
+    pub fn queue_write(&self, id: ImageId) -> Result<()> {
+        self.0
+            .prepare_cached("INSERT OR IGNORE INTO pending_writes VALUES (?1)")?
+            .execute([id])?;
+        Ok(())
+    }
+
+    pub fn commit(self) -> Result<()> {
+        Ok(self.0.commit()?)
+    }
+}
+
+/// OSによらず `/` 区切りにする。UTF-8 でないパスは走査の時点で除いてある。
+fn db_path(path: &Path) -> String {
+    path.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("/")
+}

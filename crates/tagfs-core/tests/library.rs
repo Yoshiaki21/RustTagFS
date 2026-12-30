@@ -1,0 +1,295 @@
+//! 起動時の突き合わせのテスト。元フォルダを変えながら、開き直した結果を確かめる。
+#![allow(non_snake_case)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use tagfs_core::{Error, Folder, Library, StartReport};
+use tagfs_meta::testimg::{jpeg, jpeg_xmp, jxl_box, jxl_codestream, jxl_container, png, png_xmp, xmp};
+
+struct Env {
+    dir: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join("src").join(name)
+    }
+
+    fn write(&self, name: &str, data: &[u8]) {
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+
+    fn db(&self) -> PathBuf {
+        self.dir.path().join("tagfs.db")
+    }
+
+    fn open(&self) -> (Library, StartReport) {
+        Library::open(&self.path(""), &self.db()).unwrap()
+    }
+
+    fn sql(&self, sql: &str) -> Vec<String> {
+        let conn = rusqlite::Connection::open(self.db()).unwrap();
+        let mut q = conn.prepare(sql).unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+}
+
+/// 種ごとに中身と大きさが違う PNG。
+fn image(seed: u64, tags: &[&str], managed: bool) -> Vec<u8> {
+    png(
+        8 + seed as u32,
+        8,
+        seed,
+        100,
+        &[png_xmp(&xmp(tags, managed, ""), false)],
+    )
+}
+
+fn names(f: &Folder) -> Vec<String> {
+    f.entries().iter().map(|(n, _)| n.to_string()).collect()
+}
+
+fn tagged(lib: &Library, tag: &str) -> Vec<String> {
+    let index = lib.index();
+    names(index.tag_folder(index.tag(tag).unwrap()).unwrap())
+}
+
+fn untagged(lib: &Library) -> Vec<String> {
+    names(lib.index().untagged())
+}
+
+fn all_tags(lib: &Library) -> Vec<String> {
+    let mut v: Vec<_> = lib.index().tags().map(|(_, n)| n.to_string()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn タグごとに分けて平らに見せる() {
+    let e = Env::new();
+    e.write("a.png", &image(1, &["風景", "海"], false));
+    e.write("sub/b.jpg", &jpeg(8, 8, 1, 50, &[jpeg_xmp(&xmp(&["海"], true, ""))]));
+    e.write(
+        "sub/deep/c.jxl",
+        &jxl_container(&[
+            jxl_box(b"xml ", &xmp(&["Sea"], true, "")),
+            jxl_box(b"jxlc", &jxl_codestream(1, 50)),
+        ]),
+    );
+    e.write("d.png", &image(4, &[], false));
+    e.write("e.png", &image(5, &["SEA", "a:b"], false));
+    e.write("hidden.png", &image(6, &["a/b"], false));
+    e.write("broken.png", b"not an image");
+    for skip in [".trash/x.png", ".rusttagfs/staging/x.png", "folder.jpg", "memo.txt"] {
+        e.write(skip, &image(9, &["除外"], false));
+    }
+    let (lib, r) = e.open();
+    assert_eq!((r.images, r.added, r.read, r.unreadable, r.hidden), (7, 7, 7, 1, 1));
+    assert_eq!(tagged(&lib, "海"), ["a.png", "b.jpg"]);
+    assert_eq!(tagged(&lib, "風景"), ["a.png"]);
+    assert_eq!(tagged(&lib, "sea"), ["c.jxl", "e.png"]);
+    // 読めない画像も見失わないように表示する
+    assert_eq!(untagged(&lib), ["broken.png", "d.png"]);
+    assert_eq!(lib.index().tags().count(), 3);
+    let id = lib.index().untagged().get("d.png").unwrap();
+    let info = lib.with_db(|db| db.info(id)).unwrap().unwrap();
+    assert_eq!((info.width, info.height), (12, 8));
+    assert!(lib.with_db(|db| db.xmp(id)).unwrap().unwrap().starts_with(b"<?xpacket"));
+}
+
+#[test]
+fn 変更がなければ画像を読まない() {
+    let e = Env::new();
+    e.write("a.png", &image(1, &["海"], true));
+    e.write("b.png", &image(2, &[], false));
+    let before = e.open().0;
+    let (after, r) = e.open();
+    assert_eq!((r.images, r.read, r.added, r.changed, r.removed), (2, 0, 0, 0, 0));
+    assert_eq!(tagged(&after, "海"), tagged(&before, "海"));
+    let id = after.index().untagged().get("b.png").unwrap();
+    assert_eq!(after.index().image(id), before.index().image(id));
+}
+
+#[test]
+fn 同じ名前には番号を付けて変えない() {
+    let e = Env::new();
+    for (n, dir) in ["1", "2", "3"].iter().enumerate() {
+        e.write(&format!("{dir}/a.png"), &image(n as u64 + 1, &["海"], true));
+    }
+    // 番号付きの名前を元から持つ画像を優先する
+    e.write("4/a (2).png", &image(4, &["海"], true));
+    let want = ["a (2).png", "a (3).png", "a (4).png", "a.png"];
+    assert_eq!(tagged(&e.open().0, "海"), want);
+    let path = |lib: &Library, name: &str| {
+        let index = lib.index();
+        let id = index.tag_folder(index.tag("海").unwrap()).unwrap().get(name).unwrap();
+        index.image(id).unwrap().path.clone()
+    };
+    let lib = e.open().0;
+    assert_eq!(path(&lib, "a.png"), Path::new("1/a.png"));
+    assert_eq!(path(&lib, "a (2).png"), Path::new("4/a (2).png"));
+    // 1つ目が消えても、ほかの番号は変わらない
+    fs::remove_file(e.path("1/a.png")).unwrap();
+    let (lib, r) = e.open();
+    assert_eq!(r.removed, 1);
+    assert_eq!(tagged(&lib, "海"), &want[..3]);
+}
+
+#[test]
+fn 印のあるファイルはファイルのタグを正とする() {
+    let e = Env::new();
+    e.write("a.png", &image(1, &["海"], true));
+    e.open();
+    e.write("a.png", &image(2, &["山"], true));
+    let (lib, r) = e.open();
+    assert_eq!((r.changed, r.restored), (1, 0));
+    assert!(tagged(&lib, "海").is_empty(), "画像がなくなったタグも残る");
+    assert_eq!(tagged(&lib, "山"), ["a.png"]);
+    // タグをすべて外した画像に、古いタグが戻らない
+    e.write("a.png", &image(3, &[], true));
+    let (lib, r) = e.open();
+    assert_eq!((r.restored, untagged(&lib)), (0, vec!["a.png".to_owned()]));
+}
+
+#[test]
+fn 編集で消えたタグはDBから戻す() {
+    let e = Env::new();
+    e.write("a.png", &image(1, &["海", "a:b"], true));
+    let id = {
+        let lib = e.open().0;
+        let index = lib.index();
+        index
+            .tag_folder(index.tag("海").unwrap())
+            .unwrap()
+            .get("a.png")
+            .unwrap()
+    };
+    e.write("a.png", &png(99, 8, 7, 100, &[]));
+    let (lib, r) = e.open();
+    assert_eq!(r.restored, 1);
+    assert_eq!(tagged(&lib, "海"), ["a.png"]);
+    let image = lib.index().image(id).unwrap().clone();
+    assert!(image.has_other_tags && image.image_date.is_some());
+    let info = lib.with_db(|db| db.info(id)).unwrap().unwrap();
+    assert_eq!(info.width, 99, "画像の情報は新しくなる");
+    let xmp = String::from_utf8(lib.with_db(|db| db.xmp(id)).unwrap().unwrap()).unwrap();
+    assert!(xmp.contains("海"), "控えの XMP は残る");
+    assert_eq!(e.sql("SELECT value FROM other_tags"), ["a:b"]);
+    assert_eq!(e.sql("SELECT 'x' FROM pending_writes").len(), 1);
+}
+
+#[test]
+fn 書き込み待ちの間はDBのタグを正とする() {
+    let e = Env::new();
+    e.write("a.png", &image(1, &["海"], true));
+    e.open();
+    e.sql("INSERT INTO pending_writes SELECT id FROM images RETURNING 'x'");
+    // 印のあるファイルに別のタグが入っていても、まだ書いていない操作を失わない
+    e.write("a.png", &image(2, &["山"], true));
+    let (lib, r) = e.open();
+    assert_eq!((r.changed, r.restored), (1, 0));
+    assert_eq!(tagged(&lib, "海"), ["a.png"]);
+    assert_eq!(e.sql("SELECT 'x' FROM pending_writes").len(), 1);
+}
+
+#[test]
+fn 停止中の移動と改名は読み直さない() {
+    let e = Env::new();
+    e.write("a.png", &image(1, &["海"], true));
+    e.write("b.png", &image(2, &["海"], true));
+    e.open();
+    fs::create_dir(e.path("sub")).unwrap();
+    fs::rename(e.path("a.png"), e.path("sub/b.png")).unwrap();
+    fs::rename(e.path("b.png"), e.path("sub/c.png")).unwrap();
+    let (lib, r) = e.open();
+    assert_eq!((r.moved, r.read, r.removed, r.images), (2, 0, 0, 2));
+    assert_eq!(tagged(&lib, "海"), ["b.png", "c.png"]);
+}
+
+#[test]
+fn 見分けのつかない移動は新しい画像として読む() {
+    let e = Env::new();
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let put = |name: &str, tag: &str| {
+        e.write(name, &image(1, &[tag], true));
+        fs::File::options()
+            .write(true)
+            .open(e.path(name))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    };
+    put("a.png", "海");
+    put("b.png", "山");
+    put("keep.png", "川");
+    e.open();
+    fs::rename(e.path("a.png"), e.path("c.png")).unwrap();
+    fs::rename(e.path("b.png"), e.path("d.png")).unwrap();
+    let (lib, r) = e.open();
+    assert_eq!((r.moved, r.added, r.removed), (0, 2, 2));
+    assert_eq!(
+        (tagged(&lib, "海"), tagged(&lib, "山")),
+        (vec!["c.png".into()], vec!["d.png".into()])
+    );
+}
+
+#[test]
+fn 元フォルダが空ならDBの記録を消さずに止まる() {
+    let e = Env::new();
+    e.write("a.png", &image(1, &["海"], true));
+    e.open();
+    fs::remove_file(e.path("a.png")).unwrap();
+    assert!(matches!(
+        Library::open(&e.path(""), &e.db()),
+        Err(Error::SourceEmpty(1))
+    ));
+    assert_eq!(e.sql("SELECT name FROM images"), ["a.png"]);
+    assert!(Library::open(&e.path("missing"), &e.db()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn 読めないフォルダの画像の記録は消さない() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new();
+    e.write("a.png", &image(1, &["海"], true));
+    e.write("locked/b.png", &image(2, &["山"], true));
+    e.open();
+    let set = |mode| fs::set_permissions(e.path("locked"), fs::Permissions::from_mode(mode)).unwrap();
+    set(0);
+    if fs::read_dir(e.path("locked")).is_ok() {
+        set(0o755);
+        panic!("root で実行すると、このテストは確かめられません");
+    }
+    // 見えない画像と同じ名前の画像が増えても、名前は重ならない
+    e.write("b.png", &image(3, &["川"], true));
+    let result = Library::open(&e.path(""), &e.db());
+    set(0o755);
+    let (lib, r) = result.unwrap();
+    assert_eq!((r.scan_errors, r.removed, r.images), (1, 0, 2));
+    assert_eq!(tagged(&lib, "川"), ["b (2).png"]);
+    assert_eq!(tagged(&e.open().0, "山"), ["b.png"]);
+}
+
+#[test]
+fn 日本語と絵文字と結合文字を扱う() {
+    let e = Env::new();
+    e.write("か\u{3099}🌊.png", &image(1, &["か\u{3099}🌊"], false));
+    let (lib, _) = e.open();
+    assert_eq!(all_tags(&lib), ["が🌊"]);
+    assert_eq!(tagged(&lib, "が🌊"), ["か\u{3099}🌊.png"], "ファイル名は変えない");
+    assert_eq!(e.open().1.read, 0);
+}

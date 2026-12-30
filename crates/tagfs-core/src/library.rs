@@ -1,0 +1,336 @@
+//! 元フォルダ・DB・索引をまとめて扱う。
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
+use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
+use tagfs_meta::{Metadata, XmpKind, read_metadata};
+use tracing::{info, warn};
+
+use crate::db::{Db, Loaded, Record};
+use crate::index::{Image, ImageId, Index};
+use crate::scan::{Found, scan};
+use crate::{Error, Result, names, tags};
+
+/// 起動時に行ったことの件数と時間。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartReport {
+    pub images: usize,
+    pub added: usize,
+    pub changed: usize,
+    /// 中身は同じで場所だけ変わった画像
+    pub moved: usize,
+    pub removed: usize,
+    /// 編集でタグが消えていたため、書き戻し待ちにした画像
+    pub restored: usize,
+    /// 中身を読んだ画像。変更がなければ0
+    pub read: usize,
+    /// 構造が壊れているなどで読めなかった画像
+    pub unreadable: usize,
+    /// 規則外のタグしか持たず、どこにも表示されない画像
+    pub hidden: usize,
+    /// 読めなかった場所の数
+    pub scan_errors: usize,
+    pub load_time: Duration,
+    pub scan_time: Duration,
+    pub read_time: Duration,
+    pub save_time: Duration,
+    pub index_time: Duration,
+}
+
+pub struct Library {
+    root: PathBuf,
+    db: Mutex<Db>,
+    index: RwLock<Index>,
+}
+
+/// 調べ直しが必要な画像。
+struct Todo {
+    found: Found,
+    /// DBに同じパスの記録があれば、その番号
+    old: Option<ImageId>,
+}
+
+impl Library {
+    /// DBと元フォルダを突き合わせ、索引を作る。元フォルダの画像には書き込まない。
+    pub fn open(root: &Path, db_path: &Path) -> Result<(Self, StartReport)> {
+        let mut report = StartReport::default();
+        let mut clock = Instant::now();
+        let mut lap = || std::mem::replace(&mut clock, Instant::now()).elapsed();
+
+        let mut db = Db::open(db_path)?;
+        let Loaded {
+            tags: mut tag_rows,
+            mut images,
+            pending,
+        } = db.load()?;
+        report.load_time = lap();
+
+        let scanned = scan(root)?;
+        report.scan_errors = scanned.errors;
+        if scanned.files.is_empty() && !images.is_empty() {
+            return Err(Error::SourceEmpty(images.len()));
+        }
+        let (mut todo, mut missing) = compare(scanned.files, &images);
+        if scanned.errors > 0 && !missing.is_empty() {
+            warn!(
+                "読めない場所があるため、見つからない {} 枚の記録を残します",
+                missing.len()
+            );
+            // 記録は残すが、実体を確かめられないので今回は見せない
+            for id in std::mem::take(&mut missing) {
+                images.remove(&id);
+            }
+        }
+        report.scan_time = lap();
+
+        let moves = find_moves(&mut todo, &mut missing, &images);
+        report.read = todo.len();
+        let read: Vec<_> = todo
+            .par_iter()
+            .map(|t| read_metadata(&root.join(&t.found.path)))
+            .collect();
+        report.read_time = lap();
+
+        if !(todo.is_empty() && moves.is_empty() && missing.is_empty()) {
+            report.removed = missing.len();
+            report.moved = moves.len();
+            let tx = db.transaction()?;
+            for id in &missing {
+                tx.remove(*id)?;
+                images.remove(id);
+            }
+            // 見せない記録の名前も使えないので、DBにある名前をすべて数える
+            let mut used: HashSet<String> = tx.names()?;
+            for (id, _) in &moves {
+                if let Some(i) = images.get(id) {
+                    used.remove(&*i.name);
+                }
+            }
+            let wanted = moves
+                .iter()
+                .map(|(_, p)| p)
+                .chain(todo.iter().filter(|t| t.old.is_none()).map(|t| &t.found.path));
+            let mut names = assign_names(wanted, &mut used).into_iter();
+            // 名前を入れ替える移動でも一意の制約に触れないよう、先に仮の名前へ逃がす
+            for (id, _) in &moves {
+                tx.park(*id)?;
+            }
+            for (id, path) in moves {
+                let name = names.next().unwrap_or_default();
+                tx.moved(id, &path, &name)?;
+                if let Some(i) = images.get_mut(&id) {
+                    i.path = path;
+                    i.name = name.into();
+                }
+            }
+            for (t, meta) in todo.into_iter().zip(read) {
+                let old = t.old.and_then(|id| images.get(&id).map(|i| (id, i)));
+                let meta = meta
+                    .inspect_err(|e| {
+                        warn!("{}: {e}", t.found.path.display());
+                        report.unreadable += 1;
+                    })
+                    .ok();
+                if meta.as_ref().is_some_and(|m| m.xmp_kind == XmpKind::Broken) {
+                    warn!("{}: XMPが壊れているため、タグを読めません", t.found.path.display());
+                }
+                let name = match old {
+                    Some((_, i)) => i.name.to_string(),
+                    None => names.next().unwrap_or_default(),
+                };
+                let waiting = old.is_some_and(|(id, _)| pending.contains(&id));
+                let (record, restore) = decide(t.found, name, old.map(|(_, i)| i), waiting, meta, |tag| {
+                    let (id, new) = tx.tag(tag)?;
+                    if new {
+                        tag_rows.push((id, tag.as_str().to_owned(), tag.key()));
+                    }
+                    Ok(id)
+                })?;
+                let old = old.map(|(id, _)| id);
+                match old {
+                    Some(_) => report.changed += 1,
+                    None => report.added += 1,
+                }
+                let id = tx.put(old, &record)?;
+                if restore {
+                    tx.queue_write(id)?;
+                    report.restored += 1;
+                }
+                images.insert(id, record.image);
+            }
+            tx.commit()?;
+        }
+        report.save_time = lap();
+
+        report.images = images.len();
+        report.hidden = images
+            .values()
+            .filter(|i| i.tags.is_empty() && i.has_other_tags)
+            .count();
+        let index = Index::build(tag_rows, images);
+        report.index_time = lap();
+        info!("起動時の走査: {report:?}");
+        if report.hidden > 0 {
+            warn!(
+                "規則外のタグしか持たないため表示されない画像が {} 枚あります",
+                report.hidden
+            );
+        }
+        Ok((
+            Self {
+                root: root.to_owned(),
+                db: Mutex::new(db),
+                index: RwLock::new(index),
+            },
+            report,
+        ))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// 索引を読む。持っている間にファイルやDBを触らないこと。
+    pub fn index(&self) -> RwLockReadGuard<'_, Index> {
+        self.index.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn with_db<T>(&self, f: impl FnOnce(&mut Db) -> T) -> T {
+        f(&mut self.db.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// 変更・追加された画像と、見つからない画像を求める。
+fn compare(files: Vec<Found>, images: &HashMap<ImageId, Image>) -> (Vec<Todo>, HashSet<ImageId>) {
+    let by_path: HashMap<&Path, (ImageId, &Image)> = images.iter().map(|(id, i)| (&*i.path, (*id, i))).collect();
+    let mut missing: HashSet<ImageId> = images.keys().copied().collect();
+    let mut todo = Vec::new();
+    for found in files {
+        match by_path.get(&*found.path) {
+            Some((id, i)) => {
+                missing.remove(id);
+                if (i.size, i.mtime) != (found.size, found.mtime) {
+                    todo.push(Todo { found, old: Some(*id) });
+                }
+            }
+            None => todo.push(Todo { found, old: None }),
+        }
+    }
+    (todo, missing)
+}
+
+/// サイズと更新時刻（ナノ秒）が一致する組を、停止中の移動・改名とみなす。
+/// 候補が2つ以上あれば決めつけず、新しい画像として読み直す。
+fn find_moves(
+    todo: &mut Vec<Todo>,
+    missing: &mut HashSet<ImageId>,
+    images: &HashMap<ImageId, Image>,
+) -> Vec<(ImageId, PathBuf)> {
+    let mut gone: HashMap<(u64, i64), Vec<ImageId>> = HashMap::new();
+    for id in missing.iter() {
+        let i = &images[id];
+        gone.entry((i.size, i.mtime)).or_default().push(*id);
+    }
+    let mut new: HashMap<(u64, i64), usize> = HashMap::new();
+    for t in todo.iter().filter(|t| t.old.is_none()) {
+        *new.entry((t.found.size, t.found.mtime)).or_default() += 1;
+    }
+    let mut moves = Vec::new();
+    todo.retain(|t| {
+        let key = (t.found.size, t.found.mtime);
+        match gone.get(&key).map(Vec::as_slice) {
+            Some([id]) if t.old.is_none() && new[&key] == 1 => {
+                missing.remove(id);
+                moves.push((*id, t.found.path.clone()));
+                false
+            }
+            _ => true,
+        }
+    });
+    moves
+}
+
+/// 新しい画像の表示名を決める。元の名前のまま使えるものを先に確保し、残りに番号を付ける。
+fn assign_names<'a>(paths: impl Iterator<Item = &'a PathBuf>, used: &mut HashSet<String>) -> Vec<String> {
+    let wanted: Vec<String> = paths
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .collect();
+    let free: Vec<bool> = wanted.iter().map(|n| used.insert(n.clone())).collect();
+    let mut out = Vec::with_capacity(wanted.len());
+    for (name, free) in wanted.into_iter().zip(free) {
+        let name = if free {
+            name
+        } else {
+            names::unique(&name, |n| used.contains(n))
+        };
+        used.insert(name.clone());
+        out.push(name);
+    }
+    out
+}
+
+/// 読み取った内容とDBの記録から、画像の新しい状態を決める（指示書7章と docs/決定事項.md）。
+/// 2つ目の値が真なら、DBの内容をファイルへ書き戻す必要がある。
+fn decide(
+    found: Found,
+    name: String,
+    old: Option<&Image>,
+    waiting: bool,
+    meta: Option<Metadata>,
+    mut tag_id: impl FnMut(&tags::TagName) -> Result<i64>,
+) -> Result<(Record, bool)> {
+    let info = meta.as_ref().map(|m| m.info);
+    let managed = meta.as_ref().is_some_and(|m| m.managed);
+    let mut image = Image {
+        path: found.path,
+        name: name.into(),
+        size: found.size,
+        mtime: found.mtime,
+        image_date: None,
+        tags: Vec::new(),
+        has_other_tags: false,
+    };
+    let subjects = meta.as_ref().map(|m| &m.subjects[..]).unwrap_or_default();
+    let (usable, others) = tags::split(subjects);
+    if let Some(old) = old.filter(|_| waiting || !managed) {
+        // 書き込み待ちか、編集で印が消えた。タグはDBを正とする。控えの XMP は上書きしない
+        image.tags.clone_from(&old.tags);
+        image.image_date = old.image_date;
+        image.has_other_tags = old.has_other_tags;
+        // 読めない画像には書き戻せない。次に変わったときに改めて判断する
+        let restore = meta.is_some() && !waiting;
+        return Ok((
+            Record {
+                image,
+                managed,
+                info,
+                other_tags: None,
+                xmp: None,
+            },
+            restore,
+        ));
+    }
+    for tag in &usable {
+        image.tags.push(tag_id(tag)?);
+    }
+    image.has_other_tags = !others.is_empty();
+    image.image_date = meta.as_ref().and_then(|m| m.image_date);
+    let xmp = meta.and_then(|m| m.xmp);
+    Ok((
+        Record {
+            image,
+            managed,
+            info,
+            other_tags: Some(others),
+            xmp,
+        },
+        false,
+    ))
+}

@@ -36,7 +36,7 @@
 - 目的: 画像に書かれたタグをフォルダとして見せる仮想ファイルシステム。C#製 TagFS の作り直し。約22,000枚の重複をなくしつつ、ジャンル別フォルダの使い勝手を保つ
 - 想定ユーザー: 本人のみ（配布しない）。CachyOS（KDE Plasma / Dolphin）版を完成させてから Windows 11 版
 - 優先順位: ①画像を失わない ②速い ③普通のフォルダと同じ使い勝手
-- 仕様の正本は `docs/指示書.md`。この文書は要点だけ
+- 仕様の正本は `docs/指示書.md`。後から決めたことは `docs/決定事項.md` にあり、そちらを優先する。この文書は要点だけ
 
 ### 2. 技術スタック
 
@@ -51,9 +51,16 @@
 | やりたいこと | 場所 |
 |---|---|
 | 仕様を確認する | `docs/指示書.md` |
+| 指示書の後に決めたこと（指示書より優先） | `docs/決定事項.md` |
 | Dolphin・cp・mv が出す呼び出しと設計への影響 | `docs/dolphin調査.md` |
-| 索引・DB・タグ規則・取り込み・操作の判断 | `crates/tagfs-core/` |
-| タグの読み書き、画像本体のハッシュ | `crates/tagfs-meta/` |
+| 起動時の突き合わせ、タグの復元の判断 | `crates/tagfs-core/src/library.rs` |
+| メモリの索引（フォルダごとの表） | `crates/tagfs-core/src/index.rs` |
+| DBの表と読み書き | `crates/tagfs-core/src/db.rs` |
+| タグ名の規則 / 表示名の番号 / 走査と除外 | `crates/tagfs-core/src/{tags,names,scan}.rs` |
+| 形式ごとの構造の解析（trait `Container`） | `crates/tagfs-meta/src/{png,jpeg,jxl}.rs` |
+| XMP の項目の読み取り | `crates/tagfs-meta/src/xmp.rs` |
+| テスト画像の生成（feature `testimg`） | `crates/tagfs-meta/src/testimg.rs` |
+| 起動時間の計測 | `crates/tagfs-core/examples/scan_bench.rs` |
 | 似た画像の判定 | `crates/tagfs-similar/` |
 | fuser との接続（引数とエラーの変換だけ） | `crates/tagfs-fuse/` |
 | 呼び出しを記録する調査用FUSE | `crates/tagfs-fuse/examples/probe.rs` |
@@ -83,6 +90,10 @@
 - タグ名は NFC・UTF-16で64文字まで・大文字小文字を区別しない。規則外のタグは見せず、消しもしない
 - 移動は「付けて外す」を1回の書き込みで行う。`タグなし` への移動は元のタグだけ、コピーは全タグを外す
 
+タグ操作と書き込み
+- タグ操作はDBと索引だけを更新して応答し、ファイルへは別スレッドで書く。`pending_writes` にある画像は**DBのタグを正とする**
+- 書き込み待ちの画像を開く・`.trash/` へ移すときは、その画像だけ先に書き終える。終了時は書き終えてからアンマウントする
+
 速度
 - `getattr` / `lookup` / `readdir` はメモリの索引だけで答える。ロック中にファイルやDBを触らない
 - inode は「フォルダ × 画像」ごとに別番号（同じだと rename をカーネルが無視する）
@@ -101,8 +112,9 @@
 
 ```bash
 cargo fmt --all --check
-cargo clippy --workspace --all-targets
-cargo test --workspace
+cargo clippy --workspace --all-targets --all-features
+cargo test --workspace --all-features   # exiftool・cjxl・convert が必要
+cargo run --release --example scan_bench -- <空のフォルダ> [枚数]
 cargo build --examples && tools/investigate/dolphin.sh <作業フォルダ> <シナリオ>
 ```
 
@@ -113,6 +125,8 @@ cargo build --examples && tools/investigate/dolphin.sh <作業フォルダ> <シ
 - `readdirplus` は `.` と `..` を必ず返す（ないと空のフォルダに貼り付けられない）
 - `Notifier` だけでは開いたままの Dolphin は更新されない
 - `.part` からの改名は、ファイルを開いたまま来る。`flush` は何度も来る。`release` は `cp` の終了を待たせない
+- `xmp_toolkit` は途中で切れたXMLを空のXMPとして受け入れる。`xmp::parse` で先に検査している
+- 元フォルダの画像が0枚になったら、ドライブ未接続とみなして起動しない（DBの記録を守るため）。読めない場所があるときも記録を消さない
 - 現行版の不具合（指示書13章）を引き継がない
 
 ### 7. 変更履歴（任意）

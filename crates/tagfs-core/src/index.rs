@@ -1,0 +1,231 @@
+//! メモリ上の索引。一覧や検索は、ファイルにもDBにも触らずにここだけで答える。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub type ImageId = i64;
+pub type TagId = i64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    /// 元フォルダからの相対パス
+    pub path: PathBuf,
+    /// 仮想フォルダでの名前。全体で一意
+    pub name: Arc<str>,
+    pub size: u64,
+    /// 元ファイルの更新時刻（1970年からのナノ秒）
+    pub mtime: i64,
+    /// 仮想フォルダで見せる更新日時（`rusttagfs:ImageDate`）。なければ `mtime` を見せる
+    pub image_date: Option<i64>,
+    /// タグ。付いた順
+    pub tags: Vec<TagId>,
+    /// 規則外のタグを持つか。タグがほかになくても `タグなし` に出さない
+    pub has_other_tags: bool,
+}
+
+impl Image {
+    pub fn is_untagged(&self) -> bool {
+        self.tags.is_empty() && !self.has_other_tags
+    }
+
+    pub fn shown_time(&self) -> i64 {
+        self.image_date.unwrap_or(self.mtime)
+    }
+}
+
+/// 仮想フォルダ1つ分の、名前順に並んだ表。
+#[derive(Debug, Default)]
+pub struct Folder {
+    entries: Vec<(Arc<str>, ImageId)>,
+}
+
+impl Folder {
+    pub fn get(&self, name: &str) -> Option<ImageId> {
+        self.find(name).ok().map(|i| self.entries[i].1)
+    }
+
+    pub fn entries(&self) -> &[(Arc<str>, ImageId)] {
+        &self.entries
+    }
+
+    fn find(&self, name: &str) -> Result<usize, usize> {
+        self.entries.binary_search_by(|(n, _)| (**n).cmp(name))
+    }
+
+    fn insert(&mut self, name: Arc<str>, id: ImageId) {
+        if let Err(i) = self.find(&name) {
+            self.entries.insert(i, (name, id));
+        }
+    }
+
+    fn remove(&mut self, name: &str) {
+        if let Ok(i) = self.find(name) {
+            self.entries.remove(i);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Tag {
+    name: Arc<str>,
+    folder: Folder,
+}
+
+#[derive(Debug, Default)]
+pub struct Index {
+    images: HashMap<ImageId, Image>,
+    tags: HashMap<TagId, Tag>,
+    /// 比較用の値 → タグ
+    keys: HashMap<String, TagId>,
+    untagged: Folder,
+}
+
+impl Index {
+    /// 起動時にまとめて作る。1枚ずつ足すより速い。
+    pub(crate) fn build(tags: Vec<(TagId, String, String)>, images: HashMap<ImageId, Image>) -> Self {
+        let mut index = Self::default();
+        for (id, name, key) in tags {
+            index.add_tag(id, &name, key);
+        }
+        for (id, image) in &images {
+            for tag in &image.tags {
+                if let Some(t) = index.tags.get_mut(tag) {
+                    t.folder.entries.push((image.name.clone(), *id));
+                }
+            }
+            if image.is_untagged() {
+                index.untagged.entries.push((image.name.clone(), *id));
+            }
+        }
+        let folders = index.tags.values_mut().map(|t| &mut t.folder);
+        folders
+            .chain([&mut index.untagged])
+            .for_each(|f| f.entries.sort_unstable());
+        index.images = images;
+        index
+    }
+
+    pub fn image(&self, id: ImageId) -> Option<&Image> {
+        self.images.get(&id)
+    }
+
+    pub fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    /// タグ名からタグを探す。大文字小文字の違いは無視する。
+    pub fn tag(&self, name: &str) -> Option<TagId> {
+        self.keys.get(&crate::TagName::parse(name).ok()?.key()).copied()
+    }
+
+    /// タグの一覧（順不同）。画像が1枚もないタグも含む。
+    pub fn tags(&self) -> impl Iterator<Item = (TagId, &Arc<str>)> {
+        self.tags.iter().map(|(id, t)| (*id, &t.name))
+    }
+
+    pub fn tag_folder(&self, id: TagId) -> Option<&Folder> {
+        self.tags.get(&id).map(|t| &t.folder)
+    }
+
+    pub fn untagged(&self) -> &Folder {
+        &self.untagged
+    }
+
+    pub fn add_tag(&mut self, id: TagId, name: &str, key: String) {
+        self.keys.insert(key, id);
+        self.tags.insert(
+            id,
+            Tag {
+                name: name.into(),
+                folder: Folder::default(),
+            },
+        );
+    }
+
+    /// 画像を追加または置き換える。関係するフォルダの表も直す。
+    pub fn put(&mut self, id: ImageId, image: Image) {
+        self.remove(id);
+        for tag in &image.tags {
+            if let Some(t) = self.tags.get_mut(tag) {
+                t.folder.insert(image.name.clone(), id);
+            }
+        }
+        if image.is_untagged() {
+            self.untagged.insert(image.name.clone(), id);
+        }
+        self.images.insert(id, image);
+    }
+
+    pub fn remove(&mut self, id: ImageId) -> Option<Image> {
+        let image = self.images.remove(&id)?;
+        for tag in &image.tags {
+            if let Some(t) = self.tags.get_mut(tag) {
+                t.folder.remove(&image.name);
+            }
+        }
+        self.untagged.remove(&image.name);
+        Some(image)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(name: &str, tags: &[TagId]) -> Image {
+        Image {
+            path: name.into(),
+            name: name.into(),
+            size: 1,
+            mtime: 5,
+            image_date: None,
+            tags: tags.to_vec(),
+            has_other_tags: false,
+        }
+    }
+
+    fn names(f: &Folder) -> Vec<&str> {
+        f.entries().iter().map(|(n, _)| &**n).collect()
+    }
+
+    #[test]
+    fn まとめて作っても1枚ずつ足しても同じ() {
+        let tags = || vec![(1, "海".into(), "海".into()), (2, "Sky".into(), "sky".into())];
+        let images = [
+            (10, image("b.png", &[1, 2])),
+            (11, image("a.png", &[1])),
+            (12, image("c.png", &[])),
+        ];
+        let built = Index::build(tags(), images.iter().cloned().collect());
+        let mut added = Index::build(tags(), HashMap::new());
+        images.iter().for_each(|(id, i)| added.put(*id, i.clone()));
+        for index in [&built, &added] {
+            assert_eq!(names(index.tag_folder(1).unwrap()), ["a.png", "b.png"]);
+            assert_eq!(names(index.tag_folder(index.tag("SKY").unwrap()).unwrap()), ["b.png"]);
+            assert_eq!(names(index.untagged()), ["c.png"]);
+            assert_eq!(index.tag_folder(1).unwrap().get("a.png"), Some(11));
+        }
+        // タグを付け替えると、元のフォルダから消える
+        added.put(10, image("b.png", &[]));
+        assert_eq!(names(added.tag_folder(1).unwrap()), ["a.png"]);
+        assert_eq!(names(added.untagged()), ["b.png", "c.png"]);
+        added.remove(11);
+        assert!(added.tag_folder(1).unwrap().entries().is_empty());
+        assert_eq!(added.tags().count(), 2);
+    }
+
+    #[test]
+    fn 規則外のタグしかない画像はタグなしに出さない() {
+        let mut index = Index::default();
+        index.put(
+            1,
+            Image {
+                has_other_tags: true,
+                ..image("a.png", &[])
+            },
+        );
+        assert!(index.untagged().entries().is_empty());
+        assert_eq!(index.image_count(), 1);
+    }
+}
