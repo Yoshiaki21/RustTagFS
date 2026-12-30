@@ -84,6 +84,7 @@
 | Dolphin での手動確認の手順 | `docs/手動確認.md` |
 | 隔離したKDE環境で Dolphin を自動操作する | `tools/investigate/` |
 | CI | `.github/workflows/ci.yml` |
+| Windows 版（フェーズ9）の準備と、最初の指示文 | `docs/windows版の始め方.md` |
 | 現行版の仕様を確認する（読むだけ） | `/home/lucifar/GitHub/TagFS/` |
 
 ### 4. 設計方針・規約
