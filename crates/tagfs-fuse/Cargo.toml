@@ -10,7 +10,12 @@ repository.workspace = true
 [lints]
 workspace = true
 
-# 本体で使い始めるフェーズ2で dependencies に移す
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 fuser.workspace = true
 libc.workspace = true
+tagfs-core.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tagfs-meta = { workspace = true, features = ["testimg"] }
+tempfile.workspace = true

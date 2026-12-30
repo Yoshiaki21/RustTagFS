@@ -1,0 +1,130 @@
+//! 仮想フォルダの見え方。索引だけを見て答え、ファイルにもDBにも触らない。
+
+use std::sync::Arc;
+
+use crate::index::{Folder, ImageId, Index, TagId};
+
+pub const TAGGED: &str = "タグあり";
+pub const UNTAGGED: &str = "タグなし";
+
+/// 画像が並ぶフォルダ。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FolderId {
+    Untagged,
+    Tag(TagId),
+}
+
+/// 仮想フォルダの中のもの。同じ画像でも、フォルダが違えば別のものとして扱う。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Node {
+    Root,
+    /// `タグあり`
+    Tagged,
+    Folder(FolderId),
+    Image(FolderId, ImageId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attr {
+    Folder,
+    /// `mtime` は見せる更新日時（1970年からのナノ秒）
+    Image {
+        size: u64,
+        mtime: i64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub name: Arc<str>,
+    pub node: Node,
+}
+
+impl Node {
+    pub fn parent(self) -> Self {
+        match self {
+            Self::Root | Self::Tagged | Self::Folder(FolderId::Untagged) => Self::Root,
+            Self::Folder(FolderId::Tag(_)) => Self::Tagged,
+            Self::Image(folder, _) => Self::Folder(folder),
+        }
+    }
+}
+
+impl Index {
+    fn folder(&self, id: FolderId) -> Option<&Folder> {
+        match id {
+            FolderId::Untagged => Some(self.untagged()),
+            FolderId::Tag(tag) => self.tag_folder(tag),
+        }
+    }
+
+    /// フォルダの中から名前で探す。
+    pub fn lookup(&self, parent: Node, name: &str) -> Option<Node> {
+        match parent {
+            Node::Root => match name {
+                TAGGED => Some(Node::Tagged),
+                UNTAGGED => Some(Node::Folder(FolderId::Untagged)),
+                _ => None,
+            },
+            // 1つのフォルダが2つの名前で見えると混乱のもとなので、登録した表記だけを受け付ける
+            Node::Tagged => self
+                .tag(name)
+                .filter(|id| self.tag_name(*id).is_some_and(|n| **n == *name))
+                .map(|id| Node::Folder(FolderId::Tag(id))),
+            Node::Folder(id) => self.folder(id)?.get(name).map(|image| Node::Image(id, image)),
+            Node::Image(..) => None,
+        }
+    }
+
+    /// 名前順の一覧。フォルダでないか、なくなっていれば `None`。
+    pub fn list(&self, node: Node) -> Option<Vec<Entry>> {
+        match node {
+            Node::Root => Some(vec![
+                Entry {
+                    name: TAGGED.into(),
+                    node: Node::Tagged,
+                },
+                Entry {
+                    name: UNTAGGED.into(),
+                    node: Node::Folder(FolderId::Untagged),
+                },
+            ]),
+            Node::Tagged => {
+                let entry = |(id, name): (TagId, &Arc<str>)| Entry {
+                    name: name.clone(),
+                    node: Node::Folder(FolderId::Tag(id)),
+                };
+                let mut out: Vec<_> = self.tags().map(entry).collect();
+                out.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                Some(out)
+            }
+            Node::Folder(id) => {
+                let entry = |(name, image): &(Arc<str>, ImageId)| Entry {
+                    name: name.clone(),
+                    node: Node::Image(id, *image),
+                };
+                Some(self.folder(id)?.entries().iter().map(entry).collect())
+            }
+            Node::Image(..) => None,
+        }
+    }
+
+    /// 属性。画像がそのフォルダからなくなっていれば `None`。
+    pub fn attr(&self, node: Node) -> Option<Attr> {
+        match node {
+            Node::Root | Node::Tagged => Some(Attr::Folder),
+            Node::Folder(id) => self.folder(id).map(|_| Attr::Folder),
+            Node::Image(folder, id) => {
+                let image = self.image(id)?;
+                let here = match folder {
+                    FolderId::Untagged => image.is_untagged(),
+                    FolderId::Tag(tag) => image.tags.contains(&tag),
+                };
+                here.then(|| Attr::Image {
+                    size: image.size,
+                    mtime: image.shown_time(),
+                })
+            }
+        }
+    }
+}

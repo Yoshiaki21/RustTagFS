@@ -1,0 +1,79 @@
+use std::fs::{self, File, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use tagfs_core::Library;
+use tagfs_fuse::Mounted;
+
+use crate::paths;
+
+pub fn run(source: &Path, mount_point: &Path) -> Result<(), String> {
+    let (source, mount_point) = check(source, mount_point)?;
+    let data = paths::data_dir(&source)?;
+    fs::create_dir_all(&data).map_err(|e| format!("{} を作れません: {e}", data.display()))?;
+    // 終了するまで持ち続ける。プロセスが落ちればOSが外すので、残骸が次の起動を妨げない
+    let _lock = lock(&data.join("lock"))?;
+
+    // 起動の途中で止められてもよいように、合図は先に受け付ける
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(|e| format!("合図を受け取れません: {e}"))?;
+    let (library, report) = Library::open(&source, &data.join("tagfs.db")).map_err(|e| e.to_string())?;
+    let mut mounted = Mounted::new(Arc::new(library), &mount_point).map_err(|e| format!("マウントできません: {e}"))?;
+    let mut unmounter = mounted.unmounter();
+    std::thread::spawn(move || {
+        for _ in signals.forever() {
+            match unmounter.unmount() {
+                Ok(()) => break,
+                Err(e) => eprintln!("アンマウントできません（使用中のソフトを閉じて、もう一度止めてください）: {e}"),
+            }
+        }
+    });
+    println!(
+        "マウントしました: {}（画像 {} 枚）",
+        mount_point.display(),
+        report.images
+    );
+    mounted.run().map_err(|e| format!("マウントが異常終了しました: {e}"))?;
+    println!("アンマウントしました");
+    Ok(())
+}
+
+/// 正規化したパスを返す。画像を失う恐れのある組み合わせは拒否する。
+fn check(source: &Path, mount_point: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let real = |p: &Path| {
+        p.canonicalize().map_err(|e| match e.raw_os_error() {
+            // ENOTCONN: 前のマウントが異常終了して残っている
+            Some(107) => format!(
+                "前のマウントが残っています。fusermount3 -u '{}' を実行してください",
+                p.display()
+            ),
+            _ => format!("{} を開けません: {e}", p.display()),
+        })
+    };
+    let (source, mount_point) = (real(source)?, real(mount_point)?);
+    if source.starts_with(&mount_point) || mount_point.starts_with(&source) {
+        return Err("元フォルダとマウント先は、互いに含まない別の場所にしてください".into());
+    }
+    let mut entries = fs::read_dir(&mount_point).map_err(|e| format!("{} を開けません: {e}", mount_point.display()))?;
+    if entries.next().is_some() {
+        return Err(format!("マウント先 {} が空ではありません", mount_point.display()));
+    }
+    Ok((source, mount_point))
+}
+
+fn lock(path: &Path) -> Result<File, String> {
+    let failed = |e: io::Error| format!("{} を使えません: {e}", path.display());
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(failed)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err("この元フォルダは、既にマウントされています".into()),
+        Err(TryLockError::Error(e)) => Err(failed(e)),
+    }
+}

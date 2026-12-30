@@ -62,9 +62,13 @@
 | テスト画像の生成（feature `testimg`） | `crates/tagfs-meta/src/testimg.rs` |
 | 起動時間の計測 | `crates/tagfs-core/examples/scan_bench.rs` |
 | 似た画像の判定 | `crates/tagfs-similar/` |
-| fuser との接続（引数とエラーの変換だけ） | `crates/tagfs-fuse/` |
+| 仮想フォルダの見え方（一覧・検索・属性） | `crates/tagfs-core/src/view.rs` |
+| FUSE の呼び出しの受け口（引数とエラーの変換だけ） / マウントの設定 | `crates/tagfs-fuse/src/{fs,lib}.rs` |
+| inode 番号の決め方 | `crates/tagfs-fuse/src/ino.rs` |
 | 呼び出しを記録する調査用FUSE | `crates/tagfs-fuse/examples/probe.rs` |
-| 実行ファイル | `crates/rusttagfs/` |
+| コマンド、二重起動の防止、終了の合図 / DBの置き場所 | `crates/rusttagfs/src/{mount,paths}.rs` |
+| 実際にマウントする結合テスト | `crates/rusttagfs/tests/mount.rs` |
+| 一覧の速度の計測 | `tools/bench/list.sh` |
 | 隔離したKDE環境で Dolphin を自動操作する | `tools/investigate/` |
 | CI | `.github/workflows/ci.yml` |
 | 現行版の仕様を確認する（読むだけ） | `/home/lucifar/GitHub/TagFS/` |
@@ -111,6 +115,7 @@
 ### 5. よく使うコマンド
 
 ```bash
+cargo run --release -p rusttagfs -- mount <元フォルダ> <マウント先>
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features
 cargo test --workspace --all-features   # exiftool・cjxl・convert が必要
@@ -126,6 +131,7 @@ cargo build --examples && tools/investigate/dolphin.sh <作業フォルダ> <シ
 - `Notifier` だけでは開いたままの Dolphin は更新されない
 - `.part` からの改名は、ファイルを開いたまま来る。`flush` は何度も来る。`release` は `cp` の終了を待たせない
 - `xmp_toolkit` は途中で切れたXMLを空のXMPとして受け入れる。`xmp::parse` で先に検査している
+- 画像とタグの番号は inode に使うので使い回さない（DBは `AUTOINCREMENT`）
 - 元フォルダの画像が0枚になったら、ドライブ未接続とみなして起動しない（DBの記録を守るため）。読めない場所があるときも記録を消さない
 - 現行版の不具合（指示書13章）を引き継がない
 

@@ -6,12 +6,14 @@ mod library;
 mod names;
 mod scan;
 mod tags;
+mod view;
 
 pub use db::Db;
 pub use index::{Folder, Image, ImageId, Index, TagId};
 pub use library::{Library, StartReport};
 pub use scan::is_target;
 pub use tags::{TagError, TagName};
+pub use view::{Attr, Entry, FolderId, Node, TAGGED, UNTAGGED};
 
 /// 元フォルダの直下に置く、本ソフトの作業用フォルダ
 pub const WORK_DIR: &str = ".rusttagfs";

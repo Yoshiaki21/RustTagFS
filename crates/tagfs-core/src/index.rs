@@ -124,6 +124,10 @@ impl Index {
         self.tags.iter().map(|(id, t)| (*id, &t.name))
     }
 
+    pub fn tag_name(&self, id: TagId) -> Option<&Arc<str>> {
+        self.tags.get(&id).map(|t| &t.name)
+    }
+
     pub fn tag_folder(&self, id: TagId) -> Option<&Folder> {
         self.tags.get(&id).map(|t| &t.folder)
     }
@@ -213,6 +217,50 @@ mod tests {
         added.remove(11);
         assert!(added.tag_folder(1).unwrap().entries().is_empty());
         assert_eq!(added.tags().count(), 2);
+    }
+
+    #[test]
+    fn 仮想フォルダをたどる() {
+        use crate::{Attr, FolderId, Node};
+        let mut index = Index::build(
+            vec![(1, "海".into(), "海".into()), (2, "Sky".into(), "sky".into())],
+            HashMap::new(),
+        );
+        index.put(
+            10,
+            Image {
+                image_date: Some(7),
+                ..image("a.png", &[1, 2])
+            },
+        );
+        let tagged = index.lookup(Node::Root, crate::TAGGED).unwrap();
+        let sea = index.lookup(tagged, "海").unwrap();
+        let sky = index.lookup(tagged, "Sky").unwrap();
+        assert_eq!(index.lookup(tagged, "sky"), None);
+        assert_eq!(index.lookup(Node::Root, "海"), None);
+        // 同じ画像でも、フォルダごとに別のもの
+        let (a, b) = (index.lookup(sea, "a.png").unwrap(), index.lookup(sky, "a.png").unwrap());
+        assert_ne!(a, b);
+        assert_eq!((a.parent(), sea.parent()), (sea, tagged));
+        assert_eq!(index.attr(a), Some(Attr::Image { size: 1, mtime: 7 }));
+        assert_eq!(index.attr(Node::Image(FolderId::Untagged, 10)), None);
+        assert_eq!(index.attr(Node::Folder(FolderId::Tag(9))), None);
+        let names = |n| {
+            index
+                .list(n)
+                .unwrap()
+                .iter()
+                .map(|e| e.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (names(Node::Root), names(tagged)),
+            (
+                vec!["タグあり".into(), "タグなし".into()],
+                vec!["Sky".into(), "海".into()]
+            )
+        );
+        assert!(index.list(a).is_none());
     }
 
     #[test]
