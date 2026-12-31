@@ -9,8 +9,6 @@ use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
-#[cfg(windows)]
-use common::trash;
 use common::{Env, names};
 use tagfs_meta::testimg::{jpeg, jpeg_xmp, png, png_xmp, xmp};
 
@@ -220,22 +218,6 @@ mod windows_only {
             "{real}"
         );
         e.stop("");
-    }
-
-    #[test]
-    fn 画像への書き込みは受け付けない() {
-        let mut e = Env::new();
-        let data = png(8, 8, 1, 100, &[png_xmp(&xmp(&["海"], true, ""), false)]);
-        e.write("a.png", &data);
-        e.mount();
-        let a = e.mnt("タグあり/海/a.png");
-        assert!(fs::write(&a, b"x").is_err());
-        assert!(fs::write(e.mnt("タグなし/b.png"), &data).is_err());
-        assert!(fs::write(e.mnt("b.png"), &data).is_err());
-        assert_eq!(fs::read(&a).unwrap(), data);
-        e.stop("");
-        assert_eq!(fs::read(e.src("a.png")).unwrap(), data);
-        assert!(trash(&e).is_empty());
     }
 
     #[test]

@@ -4,10 +4,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
-use tagfs_core::Writers;
+use tagfs_core::{Watcher, Writers};
 use tagfs_winfsp::Mounted;
+use tracing::error;
 
 use crate::config::Config;
+use crate::notice::Notice;
 use crate::open::{announce, open_library, say};
 use crate::system::{Stop, drives};
 
@@ -22,25 +24,56 @@ pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), Str
     // 合図と異常終了の、先に来た方で終わる
     let (finished, wait) = mpsc::channel();
     let failed = finished.clone();
-    let mounted = Mounted::new(library.clone(), &drive, move || {
-        let _ = failed.send(false);
-    })
+    let notice = Notice::start();
+    let mounted = Mounted::new(
+        library.clone(),
+        &drive,
+        move || {
+            let _ = failed.send(false);
+        },
+        move |name, _| notice.not_received(name),
+    )
     .map_err(|e| format!("{drive} にマウントできません: {e}"))?;
     let writers = Writers::start(&library);
+    let watcher = Watcher::start(&library)
+        .inspect_err(|e| {
+            error!("元フォルダを監視できません。外部での変更は、次の起動まで反映されません: {e}");
+        })
+        .ok();
     announce(&source, Path::new(&drive), &report);
-    let waiting = library.clone();
+    let receiving = library.clone();
     std::thread::spawn(move || {
         stop.wait();
-        let n = waiting.waiting_writes();
+        let _ = finished.send(true);
+        // もう一度合図が来たら、受け取りを打ち切る
+        if stop.wait() {
+            receiving.close_uploads();
+        }
+    });
+    let normally = wait.recv().unwrap_or(true);
+    if normally {
+        mounted.close();
+        let n = library.receiving();
+        if n > 0 {
+            say(
+                io::stderr(),
+                &format!("書き込み中のファイル {n} 個を待っています（もう一度止めると待たずに終わります）"),
+            );
+        }
+        // 途中で切ると、そのデータが使えなくなる。アンマウントした後は書き込めないので、先に待つ
+        library.wait_uploads();
+        let n = library.waiting_writes();
         if n > 0 {
             say(io::stderr(), &format!("{n} 枚の画像にタグを書いてから終了します"));
         }
-        waiting.wait_writes();
-        let _ = finished.send(true);
-    });
-    let normally = wait.recv().unwrap_or(true);
+        library.wait_writes();
+    }
     mounted.unmount();
-    // 異常終了した場合のために、残りを書く
+    library.close_uploads();
+    if let Some(w) = watcher {
+        w.finish();
+    }
+    // 開かれていて書けなかったものと、異常終了した場合の残りを書く
     let left = writers.finish();
     if !normally {
         return Err("マウントが異常終了しました".into());

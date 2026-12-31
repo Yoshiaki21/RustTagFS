@@ -33,6 +33,8 @@ const EMPTY: Duration = Duration::from_secs(60);
 /// コピーの手掛かりとして、読んだことを覚えておく時間と件数
 const READ_KEEP: Duration = Duration::from_secs(60);
 const READ_MAX: usize = 256;
+/// Windows で、書き込み先を作る前に読んだものをコピーの手掛かりにする時間
+const READ_BEFORE: Duration = Duration::from_secs(2);
 
 /// 書き込み中のファイル1つ。
 struct Upload {
@@ -66,6 +68,8 @@ struct State {
     mixed: bool,
     /// 作ったプロセス
     process: u32,
+    /// 閉じたら捨てる約束で作られた
+    scratch: bool,
     since: Instant,
     end: Option<End>,
 }
@@ -85,6 +89,7 @@ enum End {
 struct Table {
     next: u64,
     by_id: HashMap<u64, Arc<Upload>>,
+    /// 鍵は `key` で作る
     names: HashMap<(FolderId, String), u64>,
     /// 直接書き換えられている画像
     over: HashMap<(FolderId, ImageId), u64>,
@@ -101,6 +106,11 @@ pub(crate) struct Uploads {
     /// 上書きの受け取りを、同じ画像に2つ作らないため
     creating: Mutex<()>,
     reads: Mutex<VecDeque<(u32, ImageId, Instant)>>,
+}
+
+/// `Table::names` の鍵。
+fn key(folder: FolderId, name: &str) -> (FolderId, String) {
+    (folder, names::fold(name).into_owned())
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -328,14 +338,14 @@ impl Library {
         let u = t.by_id.get(&id)?;
         let key = {
             let s = u.state();
-            s.end.map(|_| (s.folder, s.name.clone()))
+            s.end.map(|_| key(s.folder, &s.name))
         };
         let newer = key.and_then(|k| t.names.get(&k)).and_then(|n| t.by_id.get(n));
         Some(newer.unwrap_or(u).clone())
     }
 
     /// 確定した直後だけ通じる名前を、確定した画像に置き換える。
-    pub(crate) fn resolve(&self, node: Node) -> Node {
+    pub fn resolve(&self, node: Node) -> Node {
         if let Node::Upload(id) = node
             && let Some(u) = self.upload_by(id)
             && let Some(End::Image { folder, id, .. }) = u.state().end
@@ -370,7 +380,7 @@ impl Library {
             if t.names.is_empty() {
                 return None;
             }
-            t.by_id.get(t.names.get(&(folder, name.to_owned()))?)?.clone()
+            t.by_id.get(t.names.get(&key(folder, name))?)?.clone()
         };
         let (end, since) = {
             let s = u.state();
@@ -394,11 +404,15 @@ impl Library {
         let uploads: Vec<(String, u64)> = {
             let t = lock(&self.uploads.table);
             let here = |f: &FolderId| Node::Folder(*f) == node;
-            let live = |id: &u64| t.by_id.get(id).is_some_and(|u| u.state().end.is_none());
+            let live = |id: &u64| {
+                let u = t.by_id.get(id)?;
+                let s = u.state();
+                (s.end.is_none() && !s.scratch).then(|| (s.name.clone(), *id))
+            };
             t.names
                 .iter()
-                .filter(|((f, _), id)| here(f) && live(id))
-                .map(|((_, n), id)| (n.clone(), *id))
+                .filter(|((f, _), _)| here(f))
+                .filter_map(|(_, id)| live(id))
                 .collect()
         };
         let index = self.index();
@@ -459,10 +473,24 @@ impl Library {
         if !(is_target(name) || names::is_temporary(name)) || name.contains('/') {
             return Err(OpError::Denied);
         }
-        if self.lookup(parent, name).is_some() {
+        self.create(folder, name, process, false)
+    }
+
+    /// 閉じたら捨てるファイルを作って開く。画像ではない名前でもよい。
+    /// IrfanView の保存画面が、保存できる場所かを試すために作る。
+    pub fn create_scratch(self: &Arc<Self>, parent: Node, name: &str, process: u32) -> Result<(Node, OpenFile)> {
+        let Node::Folder(folder) = parent else {
+            return Err(OpError::Denied);
+        };
+        self.create(folder, name, process, true)
+    }
+
+    fn create(self: &Arc<Self>, folder: FolderId, name: &str, process: u32, scratch: bool) -> Result<(Node, OpenFile)> {
+        if self.lookup(Node::Folder(folder), name).is_some() {
             return Err(OpError::Exists);
         }
         let u = self.receive(folder, name, None, process, |_| Ok(()))?;
+        u.state().scratch = scratch;
         let file = OpenFile {
             library: self.clone(),
             node: Node::Upload(u.id),
@@ -472,6 +500,12 @@ impl Library {
             upload: Mutex::new(Some(u.clone())),
         };
         Ok((Node::Upload(u.id), file))
+    }
+
+    /// 受け取り中のファイルの、書かれた名前。
+    pub fn upload_name(&self, node: Node) -> Option<String> {
+        let Node::Upload(id) = node else { return None };
+        Some(self.upload_by(id)?.state().name.clone())
     }
 
     /// 受け取り用のファイルを作って登録する。開いている数は1から始まる。
@@ -517,6 +551,7 @@ impl Library {
                 copied: None,
                 mixed: over.is_some(),
                 process,
+                scratch: false,
                 since: Instant::now(),
                 end: None,
             }),
@@ -524,7 +559,7 @@ impl Library {
         t.by_id.insert(u.id, u.clone());
         match over {
             Some(id) => t.over.insert((folder, id), u.id),
-            None => t.names.insert((folder, name.to_owned()), u.id),
+            None => t.names.insert(key(folder, name), u.id),
         };
         Ok(u)
     }
@@ -544,7 +579,7 @@ impl Library {
                 }
                 let name = u.state().name.clone();
                 let (folder, id, image) = self.image_at(self.resolve(node))?;
-                if *image.name != *name {
+                if names::fold(&image.name) != names::fold(&name) {
                     // 番号が付いたか、既にあった画像にまとめた直後。同じ名前の別の画像として受け取る
                     let _lock = self.queue.lock(id);
                     let from = self.root().join(&image.path);
@@ -679,8 +714,11 @@ impl Library {
         if io.closed {
             return Ok(());
         }
-        let name = u.state().name.clone();
-        if !is_target(&name) {
+        let (name, scratch) = {
+            let s = u.state();
+            (s.name.clone(), s.scratch)
+        };
+        if scratch || !is_target(&name) {
             return Ok(());
         }
         self.check_file(u, &io, &name)
@@ -710,13 +748,14 @@ impl Library {
     fn settle(&self, u: &Upload) {
         {
             let mut io = u.write_io();
-            let (handles, end, name) = {
+            let (handles, end, name, scratch) = {
                 let s = u.state();
-                (s.handles, s.end, s.name.clone())
+                (s.handles, s.end, s.name.clone(), s.scratch)
             };
             if handles == 0 {
                 match end {
                     Some(_) => io.file = None,
+                    None if scratch => self.throw_away(u, &mut io),
                     None if is_target(&name) && !is_empty(&io) => {
                         if let Err(e) = self.finish(u, &mut io) {
                             self.fail(u, &mut io, &e.to_string());
@@ -731,6 +770,14 @@ impl Library {
         self.uploads.changed.notify_all();
     }
 
+    /// 閉じたら捨てる約束のファイルを捨てる。
+    fn throw_away(&self, u: &Upload, io: &mut Io) {
+        if let Err(e) = fs::remove_file(&u.path) {
+            warn!("{} を消せません: {e}", u.path.display());
+        }
+        self.end(u, io, End::Gone);
+    }
+
     /// 受け取ったものを確定する。失敗したら、何も変えずに `Err` を返す。
     fn finish(&self, u: &Upload, io: &mut Io) -> Result<(FolderId, ImageId)> {
         let (folder, name, over) = {
@@ -738,6 +785,13 @@ impl Library {
             (s.folder, s.name.clone(), s.over)
         };
         self.check_file(u, io, &name)?;
+        if cfg!(windows)
+            && let Some(f) = &io.file
+        {
+            // NTFS は、書いたハンドルが閉じられたときに更新時刻を変えることがある。自分で設定すると変わらなくなる。
+            // 記録した時刻と食い違うと、外部での編集とみなしてタグを書くのを待ってしまう
+            f.set_modified(f.metadata()?.modified()?)?;
+        }
         let done = match over {
             Some(id) => self.finish_over(u, folder, id)?,
             None => None,
@@ -786,9 +840,9 @@ impl Library {
     /// 新しい画像として取り込むか、同じ画像があればそのタグを変える。2つ目の値は、新しく取り込んだか。
     fn finish_new(&self, u: &Upload, folder: FolderId, name: &str) -> Result<(ImageId, bool)> {
         let _importing = lock(&self.uploads.importing);
-        let (time, copied, process) = {
+        let (time, copied, process, since) = {
             let s = u.state();
-            (s.time, s.copied.filter(|_| !s.mixed), s.process)
+            (s.time, s.copied.filter(|_| !s.mixed), s.process, s.since)
         };
         let len = fs::metadata(&u.path)?.len();
         // 仮想フォルダの画像を、最初から最後まで写したもの
@@ -800,7 +854,7 @@ impl Library {
         }
         let meta = read_metadata(&u.path)?;
         if let Some(id) = self.duplicate(&u.path, &meta.info)?
-            && self.retag(id, folder, self.was_read(process, id))?
+            && self.retag(id, folder, self.was_read(process, id, since))?
         {
             info!(target: "duplicate", "{name} は既にある画像と同じなので、1枚にまとめました");
             self.discard_same(u);
@@ -852,7 +906,7 @@ impl Library {
         let id = match saved {
             Ok(id) => id,
             Err(e) => {
-                fs::rename(&to, &u.path)?;
+                tagfs_meta::rename(&to, &u.path)?;
                 return Err(e.into());
             }
         };
@@ -874,7 +928,8 @@ impl Library {
         };
         let path = self.root().join(&image.path);
         let len = fs::metadata(&u.path)?.len();
-        if copied == Some((id, len)) {
+        // Windows ではどこから写したかが分からないので、中身を比べる
+        if copied == Some((id, len)) || (cfg!(windows) && same_bytes(&u.path, &path)?) {
             // 同じ画像を自分自身に写しただけ
             self.discard_same(u);
             return Ok(Some(id));
@@ -940,8 +995,8 @@ impl Library {
             tx.commit()
         });
         if let Err(e) = saved {
-            fs::rename(&path, &u.path)?;
-            fs::rename(&trash, &path)?;
+            tagfs_meta::rename(&path, &u.path)?;
+            tagfs_meta::rename(&trash, &path)?;
             return Err(e.into());
         }
         self.index_mut().put(id, record.image);
@@ -1034,22 +1089,32 @@ impl Library {
         Ok(None)
     }
 
-    /// 同じプロセスが、少し前にこの画像を読んだか。
-    fn was_read(&self, process: u32, id: ImageId) -> bool {
+    /// 同じプロセスが、少し前にこの画像を読んだか。`since` は、書き込み先を作った時刻。
+    fn was_read(&self, process: u32, id: ImageId, since: Instant) -> bool {
+        // エクスプローラーはサムネイルのためにも読むので、Windows では書き込みに近いものだけをコピーとみなす
+        let recent = |at: &Instant| match cfg!(windows) {
+            true => *at + READ_BEFORE >= since,
+            false => at.elapsed() < READ_KEEP,
+        };
         process != 0
             && lock(&self.uploads.reads)
                 .iter()
-                .any(|(p, i, at)| (*p, *i) == (process, id) && at.elapsed() < READ_KEEP)
+                .any(|(p, i, at)| (*p, *i) == (process, id) && recent(at))
     }
 
     /// 確定できなかったデータを `failed/` へ移す。
     fn fail(&self, u: &Upload, io: &mut Io, why: &str) {
         let name = u.state().name.clone();
         match move_to_failed(self.root(), &u.path, &name) {
-            Ok(to) => error!(
-                "{name} を取り込めません（{why}）。受け取ったデータは {} にあります",
-                to.display()
-            ),
+            Ok(to) => {
+                error!(
+                    "{name} を取り込めません（{why}）。受け取ったデータは {} にあります",
+                    to.display()
+                );
+                if let Some(l) = self.listener() {
+                    l.failed(&name, &to);
+                }
+            }
             Err(e) => error!(
                 "{name} を取り込めません（{why}）。受け取ったデータは {} にあります（{FAILED} へ移せません: {e}）",
                 u.path.display()
@@ -1122,7 +1187,7 @@ impl Library {
             std::mem::replace(&mut s.over, over),
         );
         t.unname(before.0, &before.1, u.id);
-        t.names.insert((folder, name), u.id);
+        t.names.insert(key(folder, &name), u.id);
         before
     }
 
@@ -1133,8 +1198,11 @@ impl Library {
         if io.closed {
             return Ok(false);
         }
-        let name = u.state().name.clone();
-        if !is_target(&name) || is_empty(&io) {
+        let (name, scratch) = {
+            let s = u.state();
+            (s.name.clone(), s.scratch)
+        };
+        if scratch || !is_target(&name) || is_empty(&io) {
             // 書いたソフト自身が片付けた仮のファイル
             fs::remove_file(&u.path)?;
             self.end(&u, &mut io, End::Gone);
@@ -1181,8 +1249,11 @@ impl Library {
             if io.closed {
                 continue;
             }
-            let name = u.state().name.clone();
-            if is_empty(&io) {
+            let (name, scratch) = {
+                let s = u.state();
+                (s.name.clone(), s.scratch)
+            };
+            if scratch || is_empty(&io) {
                 let _ = fs::remove_file(&u.path);
                 self.end(&u, &mut io, End::Gone);
             } else if !is_target(&name) {
@@ -1205,13 +1276,13 @@ impl Upload {
 impl Table {
     /// 書き込み中のものが、この名前を使っているか。
     fn taken(&self, folder: FolderId, name: &str) -> bool {
-        let id = self.names.get(&(folder, name.to_owned()));
+        let id = self.names.get(&key(folder, name));
         id.and_then(|id| self.by_id.get(id))
             .is_some_and(|u| u.state().end.is_none())
     }
 
     fn unname(&mut self, folder: FolderId, name: &str, id: u64) {
-        let key = (folder, name.to_owned());
+        let key = key(folder, name);
         if self.names.get(&key) == Some(&id) {
             self.names.remove(&key);
         }
@@ -1243,13 +1314,34 @@ fn is_empty(io: &Io) -> bool {
     len == Some(0)
 }
 
+/// 2つのファイルの中身が、1バイトも違わないか。
+fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    let (a, b) = (File::open(a)?, File::open(b)?);
+    let len = a.metadata()?.len();
+    if len != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(x.len() as u64) as usize;
+        io::Read::read_exact(&mut &a, &mut x[..n])?;
+        io::Read::read_exact(&mut &b, &mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        at += n as u64;
+    }
+    Ok(true)
+}
+
 /// 置き場所へ移す。既にファイルがあれば、上書きせずに失敗する。
 pub(crate) fn place(from: &Path, to: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
-        Ok(()) => fs::remove_file(from),
+        Ok(()) => tagfs_meta::patiently(|| fs::remove_file(from)),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
         // ハードリンクのないファイルシステム
-        Err(_) => fs::rename(from, to),
+        Err(_) => tagfs_meta::rename(from, to),
     }
 }
 
@@ -1269,7 +1361,7 @@ fn move_to_failed(root: &Path, from: &Path, name: &str) -> io::Result<PathBuf> {
     let dir = root.join(WORK_DIR).join(FAILED);
     fs::create_dir_all(&dir)?;
     let to = dir.join(names::prefixed(&format!("{}_", Uuid::new_v4().simple()), name));
-    fs::rename(from, &to)?;
+    tagfs_meta::rename(from, &to)?;
     Ok(to)
 }
 

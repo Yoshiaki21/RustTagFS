@@ -5,6 +5,8 @@ mod log;
 mod migrate;
 #[cfg_attr(windows, path = "mount_windows.rs")]
 mod mount;
+#[cfg(windows)]
+mod notice;
 mod open;
 mod paths;
 mod progress;

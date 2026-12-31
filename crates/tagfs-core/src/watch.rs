@@ -19,7 +19,7 @@ use crate::index::{Image, ImageId};
 use crate::library::decide;
 use crate::ops::{Change, OpError};
 use crate::queue::{SETTLE, is_recent};
-use crate::scan::{Found, find, scan_dir};
+use crate::scan::{Found, find, real_path, scan_dir};
 use crate::{Library, Node, TRASH_DIR, WORK_DIR, names};
 
 type Result<T> = std::result::Result<T, OpError>;
@@ -156,11 +156,17 @@ impl Watch {
     }
 
     /// これらの場所を索引と見比べ、違いを反映する。
-    fn compare(&mut self, places: HashSet<PathBuf>) {
+    fn compare(&mut self, mut places: HashSet<PathBuf>) {
         let library = self.library.clone();
         let root = library.root();
         let (mut found, mut errors) = (HashMap::new(), 0);
-        for place in &places {
+        // 今ある場所の、実際の表記。違う表記の記録は「見つからない」とみなし、移動として扱う
+        let now: HashSet<PathBuf> = match cfg!(windows) {
+            true => places.iter().filter_map(|p| real_path(root, p)).collect(),
+            false => places.clone(),
+        };
+        places.extend(now.iter().cloned());
+        for place in &now {
             match find(root, place) {
                 Ok(Some(f)) => {
                     found.insert(f.path.clone(), f);
@@ -474,7 +480,7 @@ impl Library {
             return Ok(false);
         };
         let same = (old.size, old.mtime) == (to.size, to.mtime);
-        if !same || !self.still(to) || self.root().join(&old.path).symlink_metadata().is_ok() {
+        if !same || !self.still(to) || real_path(self.root(), &old.path).is_some_and(|p| p == old.path) {
             return Ok(false);
         }
         if self.index().images().any(|(_, i)| i.path == to.path) {
@@ -487,8 +493,12 @@ impl Library {
         if tx.image_at(&to.path)?.is_some() {
             return Ok(false);
         }
+        // 大文字小文字だけの変更なら、自分の名前とは重ならない
+        let same_name = names::fold(&old.name) == names::fold(&file);
         let name = if keep {
             old.name.clone()
+        } else if same_name {
+            file.into()
         } else {
             unused_name(&tx, &file)?.into()
         };
@@ -519,8 +529,11 @@ impl Library {
                     .collect()
             };
             for (id, image) in images {
+                let other = || real_path(self.root(), &image.path).is_some_and(|p| p != image.path);
                 match self.root().join(&image.path).symlink_metadata() {
                     Err(e) if is_gone(&e) => gone.push((id, image)),
+                    // 大文字小文字だけが違う名前になり、別の画像として記録されている
+                    Ok(_) if other() => gone.push((id, image)),
                     _ => back.push(image.path),
                 }
             }

@@ -1,17 +1,15 @@
 //! 元フォルダの監視・設定・ログ（指示書8章と9章）を、実際にマウントして確かめる。
-#![cfg(target_os = "linux")]
 #![allow(non_snake_case)]
 
 mod common;
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::process::Command;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant, SystemTime};
 
 use common::{Env, log, names, trash, until};
-use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
+use notify::{RecursiveMode, Watcher};
 use tagfs_meta::testimg::{png, png_xmp, xmp};
 use tagfs_meta::{body_hash, read_metadata};
 
@@ -69,7 +67,7 @@ fn 外部での追加と削除() {
     fs::rename(e.mnt("タグあり/新/n.png"), e.mnt("タグなし/n.png")).unwrap();
     e.stop("-TERM");
     assert_eq!(subjects(&e, "n.png"), ["A", "後から"]);
-    let log = log(&e);
+    let log = log(&e).replace('\\', "/");
     assert!(log.contains("外部で追加されました: x/y/a.png") && log.contains("外部で消されました: free.png"));
     e.mount();
     assert_eq!(names(&e.mnt("タグあり/A")), ["a.png", "b.png", "n.png"]);
@@ -219,8 +217,10 @@ fn 自分の書き込みを外部の変更と間違えない() {
     assert!(!log.contains("ERROR"), "{log}");
 }
 
+#[cfg(not(windows))]
 #[test]
 fn 開いているフォルダに知らせる() {
+    use notify::{EventKind, event::ModifyKind};
     let mut e = setup();
     let (send, receive) = channel();
     let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
@@ -254,7 +254,7 @@ fn 開いているフォルダに知らせる() {
 fn 設定とログと控え() {
     let mut e = setup();
     e.stop("-TERM");
-    let data = e.dir.path().join("data/rusttagfs");
+    let data = e.dir.path().join("data").join("rusttagfs");
     let config = data.join("config.toml");
     let find = |suffix: &str| files(&data).into_iter().filter(|n| n.ends_with(suffix)).count();
     assert_eq!((find(".log"), find("backup/tagfs-2000-01-01.db")), (1, 0));
@@ -278,7 +278,7 @@ fn 設定とログと控え() {
     fs::write(&config, "[log]\nopration = true\n").unwrap();
     assert!(e.fails(&e.src(""), &e.mnt("")).contains("opration"));
     fs::remove_file(&config).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_rusttagfs"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rusttagfs"))
         .args(["mount", "/", "/", "--config", "/存在しない"])
         .output()
         .unwrap();
@@ -300,4 +300,87 @@ fn files(dir: &std::path::Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// WinFsp が自動で知らせるのは、操作されたファイルだけ。ほかに変わったものは自分で知らせる。
+#[cfg(windows)]
+#[test]
+fn 開いているフォルダに知らせる() {
+    use notify::EventKind::{Create, Modify, Remove};
+    let mut e = setup();
+    let (send, receive) = channel();
+    let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+        let ev = ev.unwrap();
+        let kind = match ev.kind {
+            Create(_) => '+',
+            Remove(_) => '-',
+            Modify(_) => '=',
+            _ => return,
+        };
+        for p in ev.paths {
+            let _ = send.send((kind, p));
+        }
+    })
+    .unwrap();
+    // 一覧を表示しているフォルダだけに知らせる
+    for f in ["タグあり", "タグあり/A", "タグあり/B", "タグなし"] {
+        names(&e.mnt(f));
+        watcher.watch(&e.mnt(f), RecursiveMode::NonRecursive).unwrap();
+    }
+    // 知らせる順番は決まっていないので、先に来たものも覚えておく
+    let mut seen = Vec::new();
+    let mut wait = |kind: char, p: &str| {
+        let limit = Instant::now() + Duration::from_secs(10);
+        let want = (kind, e.at.join(p.replace('/', "\\")));
+        while !seen.contains(&want) {
+            let left = limit.saturating_duration_since(Instant::now());
+            seen.push(receive.recv_timeout(left).unwrap_or_else(|_| panic!("{want:?}")));
+        }
+        seen.retain(|s| *s != want);
+    };
+    // 外部での追加・編集・削除
+    e.write("n.png", &image(40, &["A"], true));
+    wait('+', "タグあり/A/n.png");
+    e.write("n.png", &image(41, &["B"], true));
+    wait('-', "タグあり/A/n.png");
+    wait('+', "タグあり/B/n.png");
+    e.write("m.png", &image(42, &["新しい"], true));
+    wait('+', "タグあり/新しい");
+    fs::remove_file(e.src("free.png")).unwrap();
+    wait('-', "タグなし/free.png");
+    // ほかのフォルダへの波及
+    fs::remove_file(e.mnt("タグあり/B/n.png")).unwrap();
+    wait('+', "タグなし/n.png");
+    // タグを書くと大きさが変わる
+    fs::rename(e.mnt("タグあり/B/b.png"), e.mnt("タグあり/新しい/b.png")).unwrap();
+    wait('=', "タグあり/A/b.png");
+    // 既にある画像と分かると、書いた名前は消えて、元の名前で現れる
+    fs::write(e.mnt("タグあり/B/copy.png"), image(1, &[], false)).unwrap();
+    wait('+', "タグあり/B/copy.png");
+    wait('+', "タグあり/B/a.png");
+    drop(watcher);
+    e.stop("");
+}
+
+/// Windows では、大文字小文字だけの改名の前後が同じファイルに見える。
+#[cfg(windows)]
+#[test]
+fn 外部での大文字小文字だけの改名() {
+    let mut e = setup();
+    fs::rename(e.src("a.png"), e.src("A.png")).unwrap();
+    shows(&e, "タグあり/A", &["A.png", "b.png"]);
+    fs::rename(e.src("sub"), e.src("SUB")).unwrap();
+    e.write("n.png", &image(50, &["A"], true));
+    shows(&e, "タグあり/A", &["A.png", "b.png", "n.png"]);
+    let after = Instant::now() + Duration::from_secs(3);
+    until("消えたとみなす時間が過ぎる", || Instant::now() > after);
+    assert_eq!(names(&e.mnt("タグあり/A")), ["A.png", "b.png", "n.png"]);
+    e.stop("");
+    let log = log(&e);
+    assert!(!log.contains("外部で消され"), "{log}");
+    // 動いていない間の改名
+    fs::rename(e.src("A.png"), e.src("a.PNG")).unwrap();
+    e.mount();
+    assert_eq!(names(&e.mnt("タグあり/A")), ["a.PNG", "b.png", "n.png"]);
+    e.stop("");
 }

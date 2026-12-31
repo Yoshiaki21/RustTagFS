@@ -1,5 +1,4 @@
 //! 取り込み・仮想フォルダ内コピー・上書き保存（指示書4章と5章）を、実際にマウントして確かめる。
-#![cfg(target_os = "linux")]
 #![allow(non_snake_case)]
 
 mod common;
@@ -7,8 +6,7 @@ mod common;
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::PathBuf;
-use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use common::{Env, errno, files, names, trash, until};
 use tagfs_meta::testimg::{
@@ -16,9 +14,6 @@ use tagfs_meta::testimg::{
 };
 use tagfs_meta::{body_hash, read_metadata};
 
-const EIO: i32 = 5;
-const EPERM: i32 = 1;
-const EEXIST: i32 = 17;
 const PROMPT: &str = "<dc:source>1girl, 猫 &amp; 犬</dc:source>";
 
 /// 種ごとに中身が違う PNG。プロンプトを XMP とテキストの両方に持つ。
@@ -57,9 +52,10 @@ fn sources(e: &Env) -> Vec<String> {
     names(&e.src("")).into_iter().filter(|n| !n.starts_with('.')).collect()
 }
 
+#[cfg(not(windows))]
 /// マウント先で、シェルのコマンドを実行する。`$O` は外のフォルダ。
 fn sh(e: &Env, cmd: &str) -> bool {
-    let out = Command::new("sh")
+    let out = std::process::Command::new("sh")
         .args(["-c", cmd])
         .current_dir(e.mnt("タグあり"))
         .env("O", e.dir.path().join("data"))
@@ -83,6 +79,7 @@ fn setup() -> Env {
     e
 }
 
+#[cfg(not(windows))]
 #[test]
 fn 外から取り込む() {
     let mut e = setup();
@@ -125,7 +122,7 @@ fn 外から取り込む() {
         time("タグあり/B/n.png"),
         UNIX_EPOCH + Duration::from_secs(1_400_000_000)
     );
-    assert!(time("タグなし/n.jxl") > SystemTime::now() - Duration::from_secs(60));
+    assert!(time("タグなし/n.jxl") > std::time::SystemTime::now() - Duration::from_secs(60));
     e.stop("-TERM");
     assert_eq!(
         sources(&e),
@@ -172,6 +169,7 @@ fn 書き込み中のファイルが見える() {
     assert_eq!(tags(&e, "w2.png"), ["A"]);
 }
 
+#[cfg(not(windows))]
 #[test]
 fn 壊れた画像は閉じるときにエラーになり失われない() {
     let mut e = setup();
@@ -212,6 +210,7 @@ fn 壊れた画像は閉じるときにエラーになり失われない() {
     );
 }
 
+#[cfg(not(windows))]
 #[test]
 fn 作れないファイル() {
     let mut e = setup();
@@ -223,9 +222,9 @@ fn 作れないファイル() {
         "タグあり/B/folder.jpg",
         "タグあり/B/.directory",
     ] {
-        assert_eq!(create(p), EPERM, "{p}");
+        assert_eq!(create(p), 1, "{p}");
     }
-    assert_eq!(create("タグあり/A/a.png"), EEXIST);
+    assert_eq!(create("タグあり/A/a.png"), 17);
     // 空のファイルは、書かれるのを待つ。何も書かれなければ何も残らない
     assert!(sh(&e, ": > B/empty.png"));
     assert_eq!(names(&e.mnt("タグあり/B")), ["empty.png"]);
@@ -234,6 +233,7 @@ fn 作れないファイル() {
     assert_eq!((sources(&e).len(), failed(&e).len(), staged(&e)), (2, 0, 0));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn 同じ画像は1枚にまとめる() {
     let mut e = setup();
@@ -261,6 +261,7 @@ fn 同じ画像は1枚にまとめる() {
     assert_eq!((failed(&e).len(), staged(&e)), (0, 0));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn 名前が重なれば番号を付ける() {
     let mut e = setup();
@@ -287,6 +288,7 @@ fn 名前が重なれば番号を付ける() {
     assert_eq!(file_hash(e.src("a (2).png")), hash(&data));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn 仮想フォルダ内のコピー() {
     let mut e = setup();
@@ -331,7 +333,7 @@ fn 仮の名前から改名する() {
     drop(f);
     // 壊れていれば改名を断り、仮の名前のまま残す
     fs::write(&part, &data[..1000]).unwrap();
-    assert_eq!(errno(fs::rename(&part, e.mnt("タグあり/B/bad.png"))), EIO);
+    assert!(fs::rename(&part, e.mnt("タグあり/B/bad.png")).is_err());
     assert!(part.exists() && failed(&e).is_empty());
     // 既存の画像の名前へ改名すると、上書き保存になる
     let new = png(80, 60, 51, 8192, &[]);
@@ -396,7 +398,10 @@ fn 上書き保存() {
     let mut f = File::create(e.mnt("タグあり/A/a.png")).unwrap();
     f.write_all(b"broken").unwrap();
     // 閉じるときのエラーを知らせない head もあるので、終了コードは見ない
+    #[cfg(not(windows))]
     let _ = sh(&e, "head -c 100 A/a.png > B/half.png");
+    #[cfg(windows)]
+    fs::write(e.mnt("タグあり/B/half.png"), &good[..100]).unwrap();
     drop(f);
     until("failed へ移る", || failed(&e).len() == 2);
     until("元の中身に戻る", || {
@@ -405,7 +410,10 @@ fn 上書き保存() {
     // 開いただけ・触っただけでは差し替えない
     drop(File::options().write(true).open(e.mnt("タグあり/A/a.png")).unwrap());
     // 自分自身や同じ画像へのコピーでも差し替えない
+    #[cfg(not(windows))]
     let _ = sh(&e, "cp A/a.png 残る/a.png");
+    #[cfg(windows)]
+    let _ = fs::copy(e.mnt("タグあり/A/a.png"), e.mnt("タグあり/残る/a.png"));
     assert_eq!(
         fs::metadata(e.mnt("タグあり/A/a.png")).unwrap().modified().unwrap(),
         old_time
@@ -449,6 +457,7 @@ fn 一度も書いていない画像の上書き保存() {
     assert!(String::from_utf8_lossy(&data).contains("1girl, 猫") && String::from_utf8_lossy(&data).contains("seed 42"));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn 途中で取り消したコピーと直後の削除() {
     let mut e = setup();
@@ -506,6 +515,7 @@ fn 強制終了しても受け取ったデータを失わない() {
     assert_eq!(fs::read(e.src("a.png")).unwrap(), image(1, &["A", "残る"]));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn 書き込み中に終了の合図が来たら待つ() {
     let mut e = setup();
@@ -556,4 +566,342 @@ fn 百枚の同時コピー() {
         assert_eq!(t, ["A", "B"], "{n}");
     }
     assert_eq!((failed(&e).len(), staged(&e)), (0, 0));
+}
+
+/// Windows での書き込み方で確かめる。`fs::copy` は、エクスプローラーと同じ `CopyFileEx` を使う。
+/// 閉じるときにはエラーを返せないので、失敗しても書いた側には分からない。
+#[cfg(windows)]
+mod windows_only {
+    use std::os::windows::fs::{FileExt, OpenOptionsExt};
+    use std::path::Path;
+
+    use super::*;
+
+    const DELETE: u32 = 0x0001_0000;
+    const WRITE: u32 = 0x4000_0000;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+    fn modified(p: &Path) -> std::time::SystemTime {
+        fs::metadata(p).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn 外から取り込む() {
+        let mut e = setup();
+        let old = UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+        let data = [
+            ("n.png", image(10, &["元のタグ", "a:b"])),
+            (
+                "n.jpg",
+                jpeg(64, 64, 11, 700_000, &[jpeg_xmp(&xmp(&["x"], false, PROMPT))]),
+            ),
+            ("n.jxl", jxl_codestream(7, 5000)),
+            ("猫🐈.png", image(12, &[])),
+        ];
+        for (n, d) in &data {
+            fs::write(outside(&e, n), d).unwrap();
+            File::options()
+                .write(true)
+                .open(outside(&e, n))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            let folder = if *n == "n.jxl" {
+                "タグなし"
+            } else {
+                "タグあり/B"
+            };
+            let to = e.mnt(folder).join(n);
+            fs::copy(outside(&e, n), &to).unwrap();
+            // 閉じたときには確定している
+            assert!(e.src(n).exists(), "{n}");
+            // 日時は受け継ぎ、書いた直後の確認・属性の変更・読み込みが通る
+            assert_eq!(modified(&to), old);
+            fs::set_permissions(&to, fs::metadata(&to).unwrap().permissions()).unwrap();
+            assert_eq!(hash(&fs::read(&to).unwrap()), hash(d));
+        }
+        assert_eq!(names(&e.mnt("タグあり/B")), ["n.jpg", "n.png", "猫🐈.png"]);
+        assert_eq!(names(&e.mnt("タグなし")), ["free.png", "n.jxl"]);
+        assert_eq!(names(&e.mnt("タグあり")), ["A", "B", "残る"], "元のタグは引き継がない");
+        e.stop("");
+        for (n, d) in &data {
+            assert_eq!(file_hash(e.src(n)), hash(d), "{n}");
+        }
+        assert_eq!(
+            ["n.png", "n.jpg", "n.jxl", "猫🐈.png"].map(|n| tags(&e, n)),
+            [vec!["B"], vec!["B"], vec![], vec!["B"]]
+        );
+        let x = String::from_utf8(read_metadata(&e.src("n.jpg")).unwrap().xmp.unwrap()).unwrap();
+        assert!(x.contains("1girl, 猫"));
+        assert_eq!((failed(&e).len(), staged(&e), trash(&e).len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn 壊れた画像は失われない() {
+        let mut e = setup();
+        let (p, j) = (image(30, &[]), jpeg(64, 64, 31, 200_000, &[]));
+        let x = jxl_container(&[jxl_box(b"jxlc", &jxl_codestream(1, 5000))]);
+        let part = jxl_container(&[jxl_box(b"jxlp", &[&[0; 4][..], &jxl_codestream(1, 5000)].concat())]);
+        let bad: [(&str, &[u8]); 5] = [
+            ("p.png", &p[..p.len() - 12]),
+            ("j.jpg", &j[..j.len() - 2]),
+            ("x.jxl", &x[..x.len() - 1]),
+            ("part.jxl", &part),
+            ("text.png", b"hello"),
+        ];
+        for (n, d) in bad {
+            let to = e.mnt("タグあり/B").join(n);
+            let mut f = File::create_new(&to).unwrap();
+            f.write_all(d).unwrap();
+            // ディスクへの書き出しを頼まれたときは、エラーを返せる
+            assert!(f.sync_all().is_err(), "{n}");
+            drop(f);
+            assert!(!to.exists(), "{n}");
+        }
+        let mut kept: Vec<_> = failed(&e).iter().map(|p| fs::read(p).unwrap()).collect();
+        let mut want: Vec<_> = bad.iter().map(|(_, d)| d.to_vec()).collect();
+        kept.sort();
+        want.sort();
+        assert!(kept == want);
+        // 後ろに余分なデータがある JPEG、拡張子の違う画像、256KBを超える1つの IDAT は受け入れる
+        let good = [
+            ("tail.jpg", [&j[..], &noise(1, 100_000)].concat()),
+            ("wrong.png", jpeg(64, 64, 32, 5000, &[])),
+            ("big.png", png(400, 300, 33, 1_000_000, &[])),
+        ];
+        for (n, d) in &good {
+            fs::write(e.mnt("タグあり/B").join(n), d).unwrap();
+        }
+        e.stop("");
+        assert_eq!(sources(&e), ["a.png", "big.png", "free.png", "tail.jpg", "wrong.png"]);
+        for (n, _) in &good {
+            assert_eq!(tags(&e, n), ["B"]);
+        }
+    }
+
+    #[test]
+    fn 作れないファイルと試し書き() {
+        let mut e = setup();
+        let create = |p: &str| errno(File::create_new(e.mnt(p)).map(|_| ()));
+        for p in [
+            "x.png",
+            "タグあり/x.png",
+            "タグなし/x.txt",
+            "タグあり/B/folder.jpg",
+            "タグあり/B/a",
+        ] {
+            assert_eq!(create(p), 5, "{p}");
+        }
+        assert_eq!(create("タグあり/A/A.png"), 80);
+        // 閉じたら消すファイルは、どんな名前でも作れて、何も残らない
+        let scratch = |p: &str| {
+            File::options()
+                .access_mode(WRITE | DELETE)
+                .custom_flags(DELETE_ON_CLOSE)
+                .create_new(true)
+                .write(true)
+                .open(e.mnt(p))
+        };
+        for p in ["タグあり/A/a", "タグあり/A/new.png", "タグなし/x.txt"] {
+            drop(scratch(p).unwrap());
+            assert!(!e.mnt(p).exists(), "{p}");
+            scratch(p).unwrap().write_all(&image(5, &[])).unwrap();
+            assert!(!e.mnt(p).exists(), "{p}");
+        }
+        assert_eq!(errno(scratch("a").map(drop)), 5);
+        assert_eq!(names(&e.mnt("タグあり/A")), ["a.png"]);
+        // 空のファイルは、書かれるのを待つ。何も書かれなければ何も残らない
+        drop(File::create_new(e.mnt("タグあり/B/empty.png")).unwrap());
+        assert_eq!(names(&e.mnt("タグあり/B")), ["empty.png"]);
+        fs::write(e.mnt("タグあり/B/empty.png"), image(6, &[])).unwrap();
+        drop(File::create_new(e.mnt("タグあり/B/empty2.png")).unwrap());
+        e.stop("");
+        assert_eq!(sources(&e), ["a.png", "empty.png", "free.png"]);
+        assert_eq!((failed(&e).len(), staged(&e)), (0, 0));
+    }
+
+    #[test]
+    fn 同じ画像は1枚にまとめる() {
+        let mut e = setup();
+        fs::write(outside(&e, "same.png"), png(40, 30, 1, 100, &[])).unwrap();
+        fs::write(outside(&e, "other.png"), png(40, 30, 99, 8192, &[])).unwrap();
+        fs::copy(outside(&e, "same.png"), e.mnt("タグあり/B/same.png")).unwrap();
+        assert!(e.mnt("タグあり/B/same.png").exists(), "直後は、書いた名前でも通じる");
+        assert_eq!(names(&e.mnt("タグあり/B")), ["a.png"]);
+        // タグなし宛てなら、既存の画像のタグは変えない
+        fs::copy(outside(&e, "same.png"), e.mnt("タグなし/same.png")).unwrap();
+        assert_eq!(names(&e.mnt("タグなし")), ["free.png"]);
+        fs::copy(outside(&e, "other.png"), e.mnt("タグあり/B/other.png")).unwrap();
+        e.stop("");
+        assert_eq!(sources(&e), ["a.png", "free.png", "other.png"]);
+        assert_eq!(tags(&e, "a.png"), ["A", "残る", "B"]);
+        assert_eq!((failed(&e).len(), staged(&e)), (0, 0));
+    }
+
+    #[test]
+    fn 名前が重なれば番号を付ける() {
+        let mut e = setup();
+        let (data, other) = (image(40, &[]), image(41, &[]));
+        // B には a.png がないが、別の画像が全体でこの名前を使っている。大文字小文字は区別しない
+        fs::write(e.mnt("タグあり/B/A.PNG"), &data).unwrap();
+        assert_eq!(names(&e.mnt("タグあり/B")), ["A (2).PNG"]);
+        // 直後に同じ名前で別の画像を書いても、前の画像を上書きしない
+        fs::write(e.mnt("タグあり/B/a.png"), &other).unwrap();
+        assert_eq!(names(&e.mnt("タグあり/B")), ["A (2).PNG", "A (3).PNG"]);
+        assert!(trash(&e).is_empty());
+        // 直後なら、書いた名前のままで移動できる
+        fs::rename(e.mnt("タグあり/B/a.png"), e.mnt("タグあり/A/a2.png")).unwrap();
+        assert_eq!(names(&e.mnt("タグあり/A")), ["a.png", "a2.png"]);
+        e.stop("");
+        assert_eq!(file_hash(e.src("a2.png")), hash(&other));
+        assert_eq!(file_hash(e.src("A (2).PNG")), hash(&data));
+    }
+
+    #[test]
+    fn 仮想フォルダ内のコピー() {
+        let mut e = setup();
+        let old = modified(&e.mnt("タグあり/A/a.png"));
+        let copy = |a: &str, b: &str| fs::copy(e.mnt(a), e.mnt(b)).unwrap();
+        copy("タグあり/A/a.png", "タグあり/B/a.png");
+        assert_eq!(names(&e.mnt("タグあり/B")), ["a.png"]);
+        assert_eq!(modified(&e.mnt("タグあり/B/a.png")), old);
+        // 別名でのコピーでも複製しない
+        copy("タグあり/A/a.png", "タグあり/A/copy.png");
+        assert_eq!(names(&e.mnt("タグあり/A")), ["a.png"]);
+        copy("タグなし/free.png", "タグあり/B/free.png");
+        assert_eq!(names(&e.mnt("タグあり/B")), ["a.png", "free.png"]);
+        // タグなしへのコピーは全タグを外す
+        copy("タグあり/A/a.png", "タグなし/a.png");
+        assert_eq!(names(&e.mnt("タグなし")), ["a.png"]);
+        // 外から同じ画像を入れても、少し前に読んだだけならタグは変えない
+        fs::write(outside(&e, "x.png"), fs::read(e.mnt("タグあり/B/free.png")).unwrap()).unwrap();
+        let after = std::time::Instant::now() + Duration::from_millis(2200);
+        until("時間が過ぎる", || std::time::Instant::now() > after);
+        fs::copy(outside(&e, "x.png"), e.mnt("タグなし/x.png")).unwrap();
+        assert_eq!(names(&e.mnt("タグあり/B")), ["free.png"]);
+        e.stop("");
+        assert_eq!(sources(&e), ["a.png", "free.png"]);
+        assert_eq!((tags(&e, "a.png").len(), tags(&e, "free.png")), (0, vec!["B".into()]));
+        assert_eq!((failed(&e).len(), staged(&e), trash(&e).len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn 途中で取り消したコピーと書き込み中の削除() {
+        let mut e = setup();
+        let data = image(70, &[]);
+        // エクスプローラーは、先に全体の大きさにしてから書き、取り消されると消す
+        let half = e.mnt("タグあり/B/half.png");
+        let mut f = File::create_new(&half).unwrap();
+        f.set_len(data.len() as u64).unwrap();
+        f.write_all(&data[..3000]).unwrap();
+        fs::remove_file(&half).unwrap();
+        drop(f);
+        until("消える", || !half.exists());
+        assert_eq!(failed(&e).len(), 1);
+        // 書き終えた直後の削除は、タグフォルダならタグを外すだけ
+        fs::write(e.mnt("タグあり/B/n.png"), &data).unwrap();
+        fs::remove_file(e.mnt("タグあり/B/n.png")).unwrap();
+        assert_eq!(names(&e.mnt("タグなし")), ["free.png", "n.png"]);
+        // 書き込み中のタグフォルダを消しても、画像は残る
+        let mut f = File::create_new(e.mnt("タグあり/B/late.png")).unwrap();
+        f.write_all(&image(71, &[])).unwrap();
+        let _ = fs::remove_dir(e.mnt("タグあり/B"));
+        drop(f);
+        e.stop("");
+        assert_eq!(staged(&e), 0);
+        assert!(e.src("late.png").exists());
+    }
+
+    #[test]
+    fn 権限と位置の指定による書き込み() {
+        let mut e = setup();
+        let data = image(75, &[]);
+        let path = e.mnt("タグあり/B/w.png");
+        let f = File::create_new(&path).unwrap();
+        // 後ろから書く
+        f.seek_write(&data[3000..], 3000).unwrap();
+        f.seek_write(&data[..3000], 0).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), data.len() as u64);
+        drop(f);
+        assert_eq!(file_hash(e.src("w.png")), hash(&data));
+        // 末尾への追記は、元の画像に直接は書かない
+        until("タグまで書き終わる", || {
+            read_metadata(&e.src("w.png")).is_ok_and(|m| m.subjects == ["B"])
+        });
+        let before = fs::read(e.src("w.png")).unwrap();
+        let mut f = File::options().append(true).open(&path).unwrap();
+        f.write_all(b"ta").unwrap();
+        f.write_all(b"il").unwrap();
+        assert!(fs::read(e.src("w.png")).unwrap() == before);
+        drop(f);
+        assert!(fs::read(e.src("w.png")).unwrap().ends_with(b"tail"));
+        // 同じ場所への切り詰めと、短くする変更
+        let f = File::options().write(true).open(&path).unwrap();
+        f.set_len(before.len() as u64).unwrap();
+        drop(f);
+        assert_eq!(fs::metadata(&path).unwrap().len(), before.len() as u64);
+        e.stop("");
+        assert_eq!((tags(&e, "w.png"), trash(&e).len()), (vec!["B".into()], 2));
+        assert_eq!(file_hash(e.src("w.png")), hash(&data));
+    }
+
+    #[test]
+    fn 三つの形式の上書き保存() {
+        let mut e = Env::new();
+        let jxl = |n: u64, x: Option<&[u8]>| {
+            let mut boxes = vec![jxl_box(b"jxlc", &jxl_codestream(n, 5000))];
+            boxes.extend(x.map(|x| jxl_box(b"xml ", x)));
+            jxl_container(&boxes)
+        };
+        let old = xmp(&["A"], false, PROMPT);
+        e.write("p.png", &image(1, &["A"]));
+        e.write("j.jpg", &jpeg(64, 64, 2, 9000, &[jpeg_xmp(&old)]));
+        e.write("x.jxl", &jxl(3, Some(&old)));
+        e.mount();
+        // 編集ソフトは、XMP を消して書くことがある
+        let new = [
+            ("p.png", png(20, 15, 4, 900, &[])),
+            ("j.jpg", jpeg(32, 32, 5, 9000, &[])),
+            ("x.jxl", jxl(6, None)),
+        ];
+        for (n, d) in &new {
+            fs::write(e.mnt("タグあり/A").join(n), d).unwrap();
+        }
+        assert_eq!(trash(&e).len(), 3);
+        e.stop("");
+        for (n, d) in &new {
+            assert_eq!(file_hash(e.src(n)), hash(d), "{n}");
+            assert_eq!(tags(&e, n), ["A"], "{n}");
+            let x = String::from_utf8(read_metadata(&e.src(n)).unwrap().xmp.unwrap()).unwrap();
+            assert!(x.contains("1girl, 猫"), "{n}: {x}");
+        }
+    }
+
+    #[test]
+    fn 書き込み中に終了の合図が来たら待つ() {
+        let mut e = setup();
+        let data = image(90, &[]);
+        let mut f = File::create_new(e.mnt("タグあり/B/slow.png")).unwrap();
+        f.write_all(&data[..3000]).unwrap();
+        let probe = e.mnt("タグあり/B/probe.png");
+        let writer = std::thread::spawn(move || {
+            // 合図の後は、新しいファイルを作れない。書き込み中のものは書き終えられる
+            until("新しい操作を断る", || {
+                let made = File::create_new(&probe);
+                let refused = made.is_err();
+                drop(made);
+                let _ = fs::remove_file(&probe);
+                refused
+            });
+            f.write_all(&data[3000..]).unwrap();
+            drop(f);
+            data
+        });
+        e.stop("");
+        let data = writer.join().unwrap();
+        assert_eq!(
+            (tags(&e, "slow.png"), file_hash(e.src("slow.png"))),
+            (vec!["B".into()], hash(&data))
+        );
+    }
 }

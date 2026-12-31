@@ -41,7 +41,7 @@ tracing-subscriber = "0.3"
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 windows = "0.61"
-winfsp = { version = "0.13", features = ["system"] }
+winfsp = { version = "0.13", features = ["notify", "system"] }
 xmp_toolkit = "2"
 
 [workspace.lints.rust]

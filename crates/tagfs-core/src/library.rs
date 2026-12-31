@@ -56,6 +56,8 @@ pub trait Listener: Send + Sync {
     fn changed_name(&self, folder: FolderId, name: &str);
     /// これらのフォルダの中身が変わった。開いているソフトの表示を更新させること。待たずに戻ること。
     fn refresh(&self, folders: &[Node]);
+    /// `name` として受け取ったデータを取り込めず、`place` に残した。待たずに戻ること。
+    fn failed(&self, _name: &str, _place: &Path) {}
 }
 
 /// ロックは「画像ごとのロック（queue）→ DB → 索引」の順に取る。索引を持ったまま、ほかを取らない。

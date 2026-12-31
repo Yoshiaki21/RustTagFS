@@ -13,6 +13,8 @@ pub struct Env {
     pub root: PathBuf,
     /// マウント先。Windows ではドライブ
     pub at: PathBuf,
+    /// 持っている間、ほかのテストは同じマウント先を使わない
+    _claim: Option<fs::File>,
     pub child: Option<Child>,
 }
 
@@ -33,11 +35,12 @@ impl Env {
         let root = dir.path().join(place);
         fs::create_dir_all(root.join("src")).unwrap();
         fs::create_dir(dir.path().join("data")).unwrap();
-        let at = mount_point(&root);
+        let (at, claim) = mount_point(&root);
         Self {
             dir,
             root,
             at,
+            _claim: claim,
             child: None,
         }
     }
@@ -116,29 +119,40 @@ impl Drop for Env {
 }
 
 #[cfg(not(windows))]
-fn mount_point(root: &Path) -> PathBuf {
+fn mount_point(root: &Path) -> (PathBuf, Option<fs::File>) {
     let at = root.join("mnt");
     fs::create_dir(&at).unwrap();
-    at
+    (at, None)
 }
 
-/// 空いているドライブ。同時に動くほかのテストとは、別のものを選ぶ。
+/// 空いているドライブ。別のプロセスで動くテストとも重ならないように、文字ごとのファイルを独占して開く。
 #[cfg(windows)]
-fn mount_point(_: &Path) -> PathBuf {
+fn mount_point(_: &Path) -> (PathBuf, Option<fs::File>) {
+    use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::GetLogicalDrives;
-    static NEXT: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
-    let mut next = NEXT.lock().unwrap();
-    // 別のプロセスで動くテストとも重なりにくいように、始める位置をずらす
-    let mut n = next.unwrap_or(std::process::id() / 4);
-    // D から Z まで。同じ文字は、ほかを一巡するまで使わない
-    let letter = |n: u32| 3 + n % 23;
-    // SAFETY: 引数のない、値を返すだけの呼び出し
-    let used = unsafe { GetLogicalDrives() };
-    while used & 1 << letter(n) != 0 {
-        n += 1;
+    let dir = std::env::temp_dir().join("rusttagfs-test-drives");
+    fs::create_dir_all(&dir).unwrap();
+    let limit = Instant::now() + Duration::from_secs(60);
+    loop {
+        for letter in 'D'..='Z' {
+            let mut o = fs::File::options();
+            let Ok(claim) = o
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(dir.join(letter.to_string()))
+            else {
+                continue;
+            };
+            // SAFETY: 引数のない、値を返すだけの呼び出し
+            if unsafe { GetLogicalDrives() } & 1 << (letter as u32 - 'A' as u32) == 0 {
+                return (format!("{letter}:\\").into(), Some(claim));
+            }
+        }
+        assert!(Instant::now() < limit, "空いているドライブがない");
+        std::thread::sleep(Duration::from_millis(20));
     }
-    *next = Some(n + 1);
-    format!("{}:\\", (b'A' + letter(n) as u8) as char).into()
 }
 
 #[cfg(windows)]
@@ -177,6 +191,8 @@ pub fn isolate(c: &mut Command, data: &Path) {
     ] {
         c.env(v, data);
     }
+    // 失敗させるテストの通知を、利用者の画面に出さない
+    c.env("RUSTTAGFS_NO_NOTICE", "1");
 }
 
 pub fn names(path: &Path) -> Vec<String> {

@@ -171,9 +171,17 @@ impl Library {
 
     /// 名前ではなく、開いたときに覚えたもので指定する削除。`Node::is_removable` が偽なら拒否する。
     pub fn remove_node(&self, node: Node) -> Result<()> {
-        match self.resolve(node) {
+        let mut now = self.resolve(node);
+        if let Node::Upload(id) = now {
+            if self.remove_upload(id)? {
+                return Ok(());
+            }
+            // 確定と重なったので、確定した後の画像として消す
+            now = self.resolve(node);
+        }
+        match now {
             Node::Folder(FolderId::Tag(id)) => self.remove_tag(id),
-            Node::Upload(id) => self.remove_upload(id).map(|_| ()),
+            Node::Upload(_) => Err(OpError::NotFound),
             node => self.remove_image(node),
         }
     }
@@ -269,14 +277,14 @@ impl Library {
             .ok_or(OpError::NotFound)?;
         let to = self.trash_path(&image.path)?;
         let from = self.root().join(&image.path);
-        fs::rename(&from, &to)?;
+        tagfs_meta::rename(&from, &to)?;
         let removed = db.transaction().and_then(|tx| {
             tx.remove(id)?;
             tx.commit()
         });
         if let Err(e) = removed {
             // DBに記録できなければ、なかったことにする
-            fs::rename(&to, &from)?;
+            tagfs_meta::rename(&to, &from)?;
             return Err(e.into());
         }
         self.queue.forget(id);
@@ -310,8 +318,20 @@ impl Library {
     }
 
     /// 名前ではなく、開いたときに覚えたもので指定する移動と改名。
-    pub fn rename_node(&self, source: Node, to: Node, new_name: &str) -> Result<()> {
-        self.rename_found(source, None, to, new_name)
+    /// 書き込み中のファイルは、`replace` が真のときだけ、既にあるものと置き換える（上書き保存になる）。
+    pub fn rename_node(&self, source: Node, to: Node, new_name: &str, replace: bool) -> Result<()> {
+        let mut now = self.resolve(source);
+        if let Node::Upload(id) = now {
+            let other = self.lookup(to, new_name).map(|n| self.resolve(n));
+            if !replace && other.is_some_and(|n| n != now) {
+                return Err(OpError::Exists);
+            }
+            if self.rename_upload(id, to, new_name)? {
+                return Ok(());
+            }
+            now = self.resolve(source);
+        }
+        self.rename_found(now, None, to, new_name)
     }
 
     /// `name` は、書かれた元の名前。
@@ -405,10 +425,10 @@ impl Library {
         change.new.path = dir.join(real);
         change.new.name = new_name.into();
         let (a, b) = (self.root().join(&old.path), self.root().join(&change.new.path));
-        fs::rename(&a, &b)?;
+        tagfs_meta::rename(&a, &b)?;
         // ここで落ちても、次の起動で大きさと更新時刻から改名と分かる
         self.apply(&mut db, vec![change], |_| Ok(())).inspect_err(|_| {
-            if let Err(e) = fs::rename(&b, &a) {
+            if let Err(e) = tagfs_meta::rename(&b, &a) {
                 warn!("{} の名前を戻せません: {e}", b.display());
             }
         })

@@ -122,7 +122,7 @@ impl Image {
         self.tags.iter().map(|t| FolderId::Tag(*t)).collect()
     }
 
-    pub(crate) fn is_in(&self, folder: FolderId) -> bool {
+    pub fn is_in(&self, folder: FolderId) -> bool {
         match folder {
             FolderId::Untagged => self.is_untagged(),
             FolderId::Tag(t) => self.tags.contains(&t),

@@ -10,7 +10,7 @@
                                  タグなし/c.jxl
 ```
 
-対応する画像は PNG・JPEG・JXL。動くのは Linux（CachyOS、KDE Plasma の Dolphin で確認）。CachyOS 版は必要な機能の実装を終え、実用確認の段階にある。Windows 11 版は未着手。
+対応する画像は PNG・JPEG・JXL。動くのは Linux（CachyOS、KDE Plasma の Dolphin で確認）。CachyOS 版は必要な機能の実装を終え、実用確認の段階にある。Windows 11 版は作成中。
 
 ## 導入
 

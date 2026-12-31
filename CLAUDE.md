@@ -76,7 +76,8 @@
 | FUSE の呼び出しの受け口（引数とエラーの変換だけ）、カーネルへの通知 / マウントの設定 | `crates/tagfs-fuse/src/{fs,lib}.rs` |
 | 開いたままの Dolphin の表示を更新させる | `crates/tagfs-fuse/src/refresh.rs` |
 | inode などの番号の決め方 | `crates/tagfs-core/src/view.rs`（`Node::number`） |
-| WinFsp の呼び出しの受け口 / マウントの設定 | `crates/tagfs-winfsp/src/{fs,lib}.rs` |
+| WinFsp の呼び出しの受け口 / マウントの設定 / 開いたままのエクスプローラーの表示を更新させる | `crates/tagfs-winfsp/src/{fs,lib,notify}.rs` |
+| 取り込みの失敗を Windows の通知で知らせる | `crates/rusttagfs/src/notice.rs` |
 | 呼び出しを記録する調査用FUSE | `crates/tagfs-fuse/examples/probe.rs` |
 | `mount` コマンド（Linux / Windows） / 元フォルダを開く・二重起動の防止 / DB・設定・ログの置き場所とパスの見せ方 | `crates/rusttagfs/src/{mount,mount_windows,open,paths}.rs` |
 | OSごとに違う機能（空き容量・ブラウザ・終了の合図） | `crates/rusttagfs/src/system.rs` |
@@ -196,6 +197,9 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 - Windows では、日時の変更と fsync に書き込み用のハンドルがいる。読み取り専用で開くと拒否される
 - Windows の内部のパスは、正規化した `\\?\` 付きのまま使う（260文字を超えるパスのため）。画面とログに出すときだけ `paths::plain` で外す
 - `.ps1` は BOM 付き UTF-8 で保存する（Windows PowerShell 5.1 が日本語を読み違えるため）。変数名は大文字小文字を区別しない
+- Windows でファイルを改名・削除するときは `tagfs_meta::{rename,patiently}` を通す。作ったばかりのファイルは、ほかのソフトが一瞬つかんでいて失敗することがある
+- Windows では閉じるとき（`cleanup`）にエラーを返せない。取り込みの失敗は `Listener::failed` から通知とログで知らせる
+- Windows では `ReplaceFileW` で入れ替えるソフトの保存は失敗する（元の画像は変わらない）
 - ExifTool は、終わるように頼んでから止める。13.59 以前は入力を閉じても終わらず、別のプログラム経由（Chocolatey など）だと、止めても本物が残る
 - Windows の仮想ドライブでは、開いたもののドライブ文字付きのパス（`canonicalize` など）は求められない（エラー1005。管理者の権限でマウントしないと Windows に登録されないため）
 - Windows PowerShell 5.1 で出力を1行ずつ読むときは、UTF-8 を指定する。既定では行末の「）」が改行を巻き込み、読み取りが終わらない

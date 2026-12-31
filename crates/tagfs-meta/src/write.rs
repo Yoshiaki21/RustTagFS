@@ -250,6 +250,34 @@ fn swap(temp: TempPath, to: &Path, permissions: Option<Permissions>) -> io::Resu
     result
 }
 
+/// ほかのソフトが一瞬だけファイルをつかんでいるせいの失敗なら、少しの間やり直す。
+///
+/// Windows では、作ったばかりのファイルをウイルス対策などが開くことがあり、その間は改名も削除もできない。
+pub fn patiently<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    #[cfg(windows)]
+    {
+        use std::time::{Duration, Instant};
+        /// アクセス拒否、共有違反、メモリに割り当てられている
+        const BUSY: [i32; 3] = [5, 32, 1224];
+        let limit = Instant::now() + Duration::from_secs(1);
+        loop {
+            match run() {
+                Err(e) if e.raw_os_error().is_some_and(|n| BUSY.contains(&n)) && Instant::now() < limit => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                r => return r,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    run()
+}
+
+/// 改名する。つかまれている間は、少し待つ。
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    patiently(|| fs::rename(from, to))
+}
+
 /// `from` を `to` に改名する。`to` があれば差し替える。失敗したら、どちらも変わらない。
 #[cfg(not(windows))]
 pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
@@ -264,13 +292,13 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     match fs::metadata(to) {
         Ok(m) if m.permissions().readonly() => {
             set_readonly(to, false)?;
-            let result = fs::rename(from, to);
+            let result = rename(from, to);
             if result.is_err() {
                 set_readonly(to, true)?;
             }
             result
         }
-        _ => fs::rename(from, to),
+        _ => rename(from, to),
     }
 }
 

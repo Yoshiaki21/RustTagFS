@@ -76,6 +76,22 @@ pub(crate) fn find(root: &Path, path: &Path) -> Result<Option<Found>> {
     }
 }
 
+/// 元フォルダの中のパスを、実際の表記に直す。なければ `None`。
+/// Windows では、大文字小文字の違うパスでも同じファイルが見つかる。
+pub(crate) fn real_path(root: &Path, path: &Path) -> Option<PathBuf> {
+    if !cfg!(windows) || path.as_os_str().is_empty() {
+        return root.join(path).symlink_metadata().is_ok().then(|| path.to_owned());
+    }
+    let full = root.join(path);
+    if full.symlink_metadata().ok()?.is_symlink() {
+        return Some(path.to_owned());
+    }
+    // 開けないファイルなどは、渡された表記のままとみなす
+    let real = full.canonicalize().ok();
+    let real = real.as_deref().and_then(|r| r.strip_prefix(root).ok());
+    Some(real.unwrap_or(path).to_owned())
+}
+
 /// `clean` なら、前回の残りの一時ファイルを消す。
 fn run(root: &Path, dir: &Path, clean: bool) -> Scan {
     let files = Mutex::new(Vec::new());
