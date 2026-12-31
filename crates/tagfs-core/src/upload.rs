@@ -878,7 +878,10 @@ impl Library {
             let used = |n: &str| self.index().image_named(n).is_some() || db.has_name(n).unwrap_or(true);
             name = names::unique(&name, used);
         }
-        let real = names::unique(&name, |n| self.root().join(n).symlink_metadata().is_ok());
+        // 大文字小文字だけが違うファイルを並べない。同じ元フォルダを Windows で使うと、片方を開けないため
+        let real = names::unique(&name, |n| {
+            self.root().join(n).symlink_metadata().is_ok() || db.has_similar_name(n).unwrap_or(false)
+        });
         let image = Image {
             path: real.into(),
             name: name.into(),

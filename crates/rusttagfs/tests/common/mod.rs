@@ -23,10 +23,12 @@ impl Env {
         Self::under("")
     }
 
-    /// 日本語を含み、Windows の通常の上限（260文字）を超える場所に置く。
+    /// 日本語を含む長い場所に置く。Windows では通常の上限（260文字）を超える。
+    /// Linux では、SQLite が開ける長さ（約500バイト）に収める。
     pub fn deep() -> Self {
-        let e = Self::under(&["長い名前のフォルダ 🌊 その"; 20].join("/"));
-        assert!(e.root.to_string_lossy().encode_utf16().count() > 260);
+        let depth = if cfg!(windows) { 20 } else { 9 };
+        let e = Self::under(&vec!["長い名前のフォルダ 🌊 その"; depth].join("/"));
+        assert!(cfg!(not(windows)) || e.root.to_string_lossy().encode_utf16().count() > 260);
         e
     }
 

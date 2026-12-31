@@ -190,6 +190,7 @@ fn 判定と記録() {
     e.write("壊れ.png", &big(3, Face::Open)[..5000]);
     let before: Vec<_> = common::files(&e, "")
         .into_iter()
+        .filter(|p| !p.starts_with(e.src(".rusttagfs")))
         .map(|p| fs::read(p).unwrap())
         .collect();
     let want = "同じ画像: 1 組 / 要確認（差分の可能性）: 2 組\n";
@@ -197,6 +198,7 @@ fn 判定と記録() {
     // 判定だけでは、画像を変えない
     let after: Vec<_> = common::files(&e, "")
         .into_iter()
+        .filter(|p| !p.starts_with(e.src(".rusttagfs")))
         .map(|p| fs::read(p).unwrap())
         .collect();
     assert!(before == after);
@@ -300,7 +302,7 @@ fn 三枚をまとめて整理しても1枚は残る() {
     assert_eq!(all.len(), 3);
     assert!(s.decide(&json!(all)).is_empty());
     s.quit();
-    assert_eq!(common::names(&e.src("")), [".trash", "大.png"]);
+    assert_eq!(common::names(&e.src("")), [".rusttagfs", ".trash", "大.png"]);
     assert_eq!(tags(&e.src("大.png")), ["1", "2", "3"]);
     assert_eq!(trash(&e).len(), 2);
 }

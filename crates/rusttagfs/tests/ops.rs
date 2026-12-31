@@ -333,7 +333,8 @@ fn 強制終了しても続きから書く() {
             (vec!["B".to_owned()], h)
         );
     }
-    assert_eq!(names(&e.src("")).len(), count as usize, "一時ファイルが残っていない");
+    let left = names(&e.src("")).into_iter().filter(|n| n != ".rusttagfs").count();
+    assert_eq!(left, count as usize, "一時ファイルが残っていない");
 }
 
 #[cfg(not(windows))]

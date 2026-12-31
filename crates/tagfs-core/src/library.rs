@@ -98,6 +98,9 @@ impl Library {
 
         let scanned = scan(root)?;
         report.scan_errors = scanned.errors;
+        if let Some(path) = scanned.nested {
+            return Err(Error::Nested(path));
+        }
         if scanned.files.is_empty() && !images.is_empty() {
             return Err(Error::SourceEmpty(images.len()));
         }
@@ -122,8 +125,9 @@ impl Library {
             .collect();
         report.read_time = lap();
 
+        let clashes = find_clashes(&images, &missing);
         let mut recent = Vec::new();
-        if !(todo.is_empty() && moves.is_empty() && missing.is_empty()) {
+        if !(todo.is_empty() && moves.is_empty() && missing.is_empty() && clashes.is_empty()) {
             report.removed = missing.len();
             report.moved = moves.len();
             let tx = db.transaction()?;
@@ -133,6 +137,15 @@ impl Library {
             }
             // 見せない記録の名前も使えないので、DBにある名前をすべて数える
             let mut used: HashSet<String> = tx.names()?;
+            for id in clashes {
+                if let Some(i) = images.get_mut(&id) {
+                    let name = names::unique(&i.name, |n| used.contains(&*fold(n)));
+                    tx.moved(id, &i.path, &name)?;
+                    used.insert(fold(&name).into_owned());
+                    info!("{} の表示名を {name} に変えました（ほかの画像と重なるため）", i.name);
+                    i.name = name.into();
+                }
+            }
             for (id, _) in &moves {
                 if let Some(i) = images.get(id) {
                     used.remove(&*fold(&i.name));
@@ -281,6 +294,15 @@ fn compare(files: Vec<Found>, images: &HashMap<ImageId, Image>) -> (Vec<Todo>, H
         }
     }
     (todo, missing)
+}
+
+/// 前の画像と表示名が重なるもの。CachyOS では並べられる `a.png` と `A.png` が、Windows では重なる。
+fn find_clashes(images: &HashMap<ImageId, Image>, missing: &HashSet<ImageId>) -> Vec<ImageId> {
+    let mut ids: Vec<ImageId> = images.keys().copied().filter(|id| !missing.contains(id)).collect();
+    ids.sort_unstable();
+    let mut seen = HashSet::new();
+    ids.retain(|id| !seen.insert(fold(&images[id].name)));
+    ids
 }
 
 /// 停止中の移動・改名を見つける。見分けのつかないものは、新しい画像として読み直す。

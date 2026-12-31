@@ -15,6 +15,18 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features --locked
       - run: cargo test --workspace --all-features --locked
+      # 同じ元フォルダを Windows と両方で使えるように、NTFS に置いた元フォルダでも確かめる
+      - name: NTFS を用意する
+        run: |
+          sudo apt-get install -y ntfs-3g
+          sudo modprobe ntfs3 || sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+          truncate -s 4G "$RUNNER_TEMP/ntfs.img"
+          mkfs.ntfs -Q -F "$RUNNER_TEMP/ntfs.img"
+          sudo mkdir /mnt/ntfs
+          sudo mount -t ntfs3 -o "loop,uid=$(id -u),gid=$(id -g)" "$RUNNER_TEMP/ntfs.img" /mnt/ntfs
+          findmnt /mnt/ntfs
+      - name: NTFS でのテスト
+        run: TMPDIR=/mnt/ntfs cargo test -p tagfs-core -p rusttagfs --all-features --locked
   # WinFsp はビルドにも要る（ヘッダーと取り込みライブラリを読むため）
   windows:
     runs-on: windows-latest

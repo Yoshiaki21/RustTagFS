@@ -11,18 +11,17 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-#[cfg(windows)]
-use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tagfs_meta::{Format, ImageInfo};
 
 use crate::index::{Image, ImageId, TagId};
-use crate::names::fold;
+use crate::names::{caseless, fold};
 use crate::similar::{Compared, Known, Looks, hash_bytes, hash_from};
 use crate::{Error, Result, TagName};
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
+/// 版1
 const SCHEMA: &str = "
 -- 番号は inode に使うので、消した画像やタグの番号を使い回さない（AUTOINCREMENT）
 CREATE TABLE images (
@@ -76,6 +75,16 @@ CREATE INDEX compared_b ON compared (b);
 CREATE TABLE decided (a BLOB NOT NULL, b BLOB NOT NULL, PRIMARY KEY (a, b)) WITHOUT ROWID;
 ";
 
+/// 大文字小文字の違いをなくした表示名（版3で追加）。
+///
+/// 版2までの Windows 版は、自作の関数を使う索引（`images_fold`）で探していた。
+/// 関数のない CachyOS 版では、その索引があるだけで書き込みに失敗する。
+const CASELESS: &str = "
+DROP INDEX IF EXISTS images_fold;
+ALTER TABLE images ADD COLUMN caseless TEXT NOT NULL DEFAULT '';
+CREATE INDEX images_caseless ON images (caseless);
+";
+
 /// DBに書く画像1枚分。
 pub(crate) struct Record {
     pub image: Image,
@@ -107,13 +116,31 @@ pub(crate) struct Loaded {
 
 /// 表示名で探す条件。Windows では大文字小文字を区別しない
 const NAMED: &str = if cfg!(windows) {
-    "SELECT 1 FROM images WHERE fold(name) = ?1"
+    CASELESS_NAMED
 } else {
     "SELECT 1 FROM images WHERE name = ?1"
 };
 
+const CASELESS_NAMED: &str = "SELECT 1 FROM images WHERE caseless = ?1";
+
 /// 残しておく控えの数
 const BACKUPS: usize = 7;
+
+/// 使われていないDBを `to` へ写す。途中で落ちても、`to` に中身の欠けたものは残らない。
+pub fn copy(path: &Path, to: &Path) -> Result<()> {
+    // 前回が異常終了だと、変更の一部が別のファイル（WAL）に残っている。まとめてから写す
+    let conn = Connection::open(path)?;
+    let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy {
+        return Err(std::io::Error::from(std::io::ErrorKind::ResourceBusy).into());
+    }
+    drop(conn);
+    let temp = to.with_file_name("tagfs.db.tmp");
+    fs::copy(path, &temp)?;
+    fs::File::options().write(true).open(&temp)?.sync_all()?;
+    fs::rename(&temp, to)?;
+    Ok(())
+}
 
 /// DBの控えを、1日1回 `backup/` に取る。DBを開く前に呼ぶこと。取ったら置き場所を返す。
 pub fn backup(path: &Path) -> Result<Option<PathBuf>> {
@@ -125,14 +152,7 @@ pub fn backup(path: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     fs::create_dir_all(&dir)?;
-    // 前回が異常終了だと、変更の一部が別のファイル（WAL）に残っている。まとめてから写す
-    let conn = Connection::open(path)?;
-    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-    drop(conn);
-    let temp = dir.join("tagfs.db.tmp");
-    fs::copy(path, &temp)?;
-    fs::File::options().write(true).open(&temp)?.sync_all()?;
-    fs::rename(&temp, &to)?;
+    copy(path, &to)?;
     let mut old = Vec::new();
     for entry in fs::read_dir(&dir)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
@@ -157,34 +177,27 @@ impl Db {
     }
 
     fn prepare(mut conn: Connection) -> Result<Self> {
-        #[cfg(windows)]
-        conn.create_scalar_function(
-            "fold",
-            1,
-            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-            |c| Ok(fold(c.get_raw(0).as_str()?).into_owned()),
-        )?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // 応答した時点でディスクに届いているようにする。タグの最新の状態はDBにしかないため
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        match version {
-            VERSION => {}
-            0 | 1 => {
-                let tx = conn.transaction()?;
-                if version == 0 {
-                    tx.execute_batch(SCHEMA)?;
-                }
-                tx.execute_batch(SIMILAR)?;
-                tx.pragma_update(None, "user_version", VERSION)?;
-                tx.commit()?;
-            }
-            v => return Err(Error::NewerDb(v)),
+        if !(0..=VERSION).contains(&version) {
+            return Err(Error::NewerDb(version));
         }
-        // 大文字小文字を区別せずに、使われている名前を探すため
-        #[cfg(windows)]
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS images_fold ON images (fold(name))")?;
+        if version < VERSION {
+            let tx = conn.transaction()?;
+            if version < 1 {
+                tx.execute_batch(SCHEMA)?;
+            }
+            if version < 2 {
+                tx.execute_batch(SIMILAR)?;
+            }
+            tx.execute_batch(CASELESS)?;
+            fill_caseless(&tx)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
+            tx.commit()?;
+        }
         Ok(Self { conn })
     }
 
@@ -356,6 +369,11 @@ impl Db {
         Ok(self.conn.prepare_cached(NAMED)?.exists([fold(name)])?)
     }
 
+    /// 大文字小文字だけが違うものも含めて、この表示名が使われているか。
+    pub(crate) fn has_similar_name(&self, name: &str) -> Result<bool> {
+        Ok(self.conn.prepare_cached(CASELESS_NAMED)?.exists([caseless(name)])?)
+    }
+
     /// 画像情報。読めなかった画像では `None`。
     pub fn info(&self, id: ImageId) -> Result<Option<ImageInfo>> {
         let sql = "SELECT format, width, height, body_len FROM images WHERE id = ?1 AND format IS NOT NULL";
@@ -394,12 +412,13 @@ impl Tx<'_> {
     pub fn put(&self, id: Option<ImageId>, r: &Record) -> Result<ImageId> {
         let i = &r.image;
         let mut q = self.0.prepare_cached(
-            "INSERT INTO images (id, path, name, size, mtime, image_date, managed, format, width, height, body_len)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO images
+                 (id, path, name, size, mtime, image_date, managed, format, width, height, body_len, caseless)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT (id) DO UPDATE SET path = excluded.path, name = excluded.name, size = excluded.size,
                  mtime = excluded.mtime, image_date = excluded.image_date, managed = excluded.managed,
                  format = excluded.format, width = excluded.width, height = excluded.height,
-                 body_len = excluded.body_len, body_hash = NULL",
+                 body_len = excluded.body_len, caseless = excluded.caseless, body_hash = NULL",
         )?;
         q.execute(params![
             id,
@@ -413,6 +432,7 @@ impl Tx<'_> {
             r.info.map(|x| x.width),
             r.info.map(|x| x.height),
             r.info.map(|x| x.body_len),
+            caseless(&i.name),
         ])?;
         if let Some(id) = id {
             self.forget_looks(id)?;
@@ -510,8 +530,8 @@ impl Tx<'_> {
     pub fn change(&self, id: ImageId, i: &Image, write: bool) -> Result<()> {
         let mut q = self
             .0
-            .prepare_cached("UPDATE images SET path = ?2, name = ?3, image_date = ?4 WHERE id = ?1")?;
-        q.execute(params![id, db_path(&i.path), &*i.name, i.image_date])?;
+            .prepare_cached("UPDATE images SET path = ?2, name = ?3, image_date = ?4, caseless = ?5 WHERE id = ?1")?;
+        q.execute(params![id, db_path(&i.path), &*i.name, i.image_date, caseless(&i.name)])?;
         self.set_tags(id, &i.tags)?;
         if write { self.queue_write(id) } else { Ok(()) }
     }
@@ -544,8 +564,8 @@ impl Tx<'_> {
     pub fn moved(&self, id: ImageId, path: &Path, name: &str) -> Result<()> {
         let mut q = self
             .0
-            .prepare_cached("UPDATE images SET path = ?2, name = ?3 WHERE id = ?1")?;
-        q.execute(params![id, db_path(path), name])?;
+            .prepare_cached("UPDATE images SET path = ?2, name = ?3, caseless = ?4 WHERE id = ?1")?;
+        q.execute(params![id, db_path(path), name, caseless(name)])?;
         Ok(())
     }
 
@@ -610,9 +630,9 @@ impl Tx<'_> {
 
     /// 名前とパスを、ほかと重ならない仮の値にする。続けて `moved` を呼ぶこと。
     pub fn park(&self, id: ImageId) -> Result<()> {
-        let mut q = self
-            .0
-            .prepare_cached("UPDATE images SET path = '/' || id, name = '/' || id WHERE id = ?1")?;
+        let mut q = self.0.prepare_cached(
+            "UPDATE images SET path = '/' || id, name = '/' || id, caseless = '/' || id WHERE id = ?1",
+        )?;
         q.execute([id])?;
         Ok(())
     }
@@ -635,6 +655,18 @@ impl Tx<'_> {
     pub fn commit(self) -> Result<()> {
         Ok(self.0.commit()?)
     }
+}
+
+fn fill_caseless(tx: &Transaction) -> Result<()> {
+    let mut all = tx.prepare("SELECT id, name FROM images")?;
+    let rows: Vec<(ImageId, String)> = all
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut q = tx.prepare("UPDATE images SET caseless = ?2 WHERE id = ?1")?;
+    for (id, name) in rows {
+        q.execute(params![id, caseless(&name)])?;
+    }
+    Ok(())
 }
 
 /// OSによらず `/` 区切りにする。UTF-8 でないパスは走査の時点で除いてある。

@@ -273,3 +273,85 @@ mod windows_only {
         e.stop("");
     }
 }
+
+/// この PC での記録の置き場所。
+fn record(e: &Env) -> std::path::PathBuf {
+    let base = e.dir.path().join("data/rusttagfs");
+    let mut dirs = names(&base).into_iter().map(|n| base.join(n));
+    dirs.find(|d| d.join("source.txt").exists()).unwrap()
+}
+
+#[test]
+fn 前の版のDBを元フォルダへ引き継ぐ() {
+    let mut e = Env::new();
+    e.write("a.png", &png(8, 8, 1, 100, &[]));
+    e.mount();
+    fs::create_dir(e.mnt("タグあり/空")).unwrap();
+    e.stop("-TERM");
+    // 前の版の置き場所に戻す
+    let old = record(&e);
+    fs::create_dir(old.join("backup")).unwrap();
+    fs::write(old.join("backup/tagfs-2000-01-01.db"), "控え").unwrap();
+    for f in names(&e.src(".rusttagfs/db"))
+        .iter()
+        .filter(|n| n.starts_with("tagfs.db"))
+    {
+        fs::rename(e.src(".rusttagfs/db").join(f), old.join(f)).unwrap();
+    }
+    fs::remove_dir_all(e.src(".rusttagfs")).unwrap();
+    // 前の版が動いている間は写さない
+    let running = fs::File::create(old.join("lock")).unwrap();
+    running.lock().unwrap();
+    assert!(e.fails(&e.src(""), &e.mnt("")).contains("既に使われています"));
+    drop(running);
+
+    e.mount();
+    assert_eq!(names(&e.mnt("タグあり")), ["空"]);
+    e.stop("-TERM");
+    assert!(old.join("tagfs.db.moved1").exists() && !old.join("tagfs.db").exists());
+    assert_eq!(
+        fs::read_to_string(e.src(".rusttagfs/db/backup/tagfs-2000-01-01.db")).unwrap(),
+        "控え"
+    );
+    assert!(common::log(&e).contains("DBを元フォルダの中へ移しました"));
+    // 元フォルダのDBを消しても、前のDBは使わない
+    fs::remove_dir_all(e.src(".rusttagfs")).unwrap();
+    e.mount();
+    assert!(names(&e.mnt("タグあり")).is_empty());
+    e.stop("-TERM");
+}
+
+#[test]
+fn 元フォルダを写すとDBも引き継ぐ() {
+    let mut e = Env::new();
+    e.write("a.png", &png(8, 8, 1, 100, &[]));
+    e.mount();
+    fs::create_dir(e.mnt("タグあり/空")).unwrap();
+    // 別の元フォルダの中にあるものは断る
+    e.write("中/b.png", &png(8, 8, 2, 100, &[]));
+    let free = e.dir.path().join("free");
+    fs::create_dir(&free).unwrap();
+    assert!(e.fails(&e.src("中"), &spare(&free)).contains("別の元フォルダ"));
+    e.stop("-TERM");
+    let new = e.root.join("よそ");
+    fs::create_dir(&new).unwrap();
+    fs::rename(e.src(""), new.join("src")).unwrap();
+    fs::create_dir(e.src("")).unwrap();
+    // ドライブが外れて空に見えるときは、作り直さない
+    assert!(e.fails(&e.src(""), &e.mnt("")).contains("空です"));
+    assert!(names(&e.src("")).is_empty());
+    // 場所を移しても、同じ中身で始まる
+    e.root = new;
+    e.mount();
+    assert_eq!(names(&e.mnt("タグあり")), ["空"]);
+    e.stop("-TERM");
+}
+
+/// 始める前に断られるので使われないが、形は正しいマウント先。
+fn spare(free: &std::path::Path) -> std::path::PathBuf {
+    if !cfg!(windows) {
+        return free.to_owned();
+    }
+    let mut letters = ('D'..='Z').rev().map(|c| std::path::PathBuf::from(format!("{c}:\\")));
+    letters.find(|p| !p.exists()).unwrap()
+}

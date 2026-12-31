@@ -1,5 +1,6 @@
 //! 元フォルダの走査。
 
+use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use std::time::UNIX_EPOCH;
 use tagfs_meta::{Format, TEMP_PREFIX};
 use tracing::{info, warn};
 
-use crate::{Result, TRASH_DIR, WORK_DIR};
+use crate::{Result, TRASH_DIR, WORK_DIR, is_source, names};
 
 /// 見つかった画像ファイル。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +26,8 @@ pub(crate) struct Scan {
     pub files: Vec<Found>,
     /// 読めなかった場所の数。0でなければ、見つからない画像を「消えた」とみなしてはいけない
     pub errors: usize,
+    /// 中にある、別の元フォルダ。画像は数えていない
+    pub nested: Option<PathBuf>,
 }
 
 /// 対象の画像ファイル名か。
@@ -96,13 +99,44 @@ pub(crate) fn real_path(root: &Path, path: &Path) -> Option<PathBuf> {
 fn run(root: &Path, dir: &Path, clean: bool) -> Scan {
     let files = Mutex::new(Vec::new());
     let errors = AtomicUsize::new(0);
-    rayon::scope(|s| walk(s, root, dir.to_owned(), clean, &files, &errors));
+    let nested = Mutex::new(None);
+    rayon::scope(|s| walk(s, root, dir.to_owned(), clean, &files, &errors, &nested));
     let mut files = files.into_inner().unwrap_or_else(|e| e.into_inner());
     files.sort_unstable_by(|a: &Found, b| a.path.cmp(&b.path));
+    let mut errors = errors.into_inner();
+    if cfg!(windows) {
+        errors += remove_twins(&mut files);
+    }
     Scan {
         files,
-        errors: errors.into_inner(),
+        errors,
+        nested: nested.into_inner().unwrap_or_else(|e| e.into_inner()),
     }
+}
+
+/// 大文字小文字だけが違うパスの画像を除き、除いた枚数を返す。
+///
+/// Linux で作ると同じフォルダに並べられるが、Windows では、どちらを開いても同じ方が開くことがある。
+/// 取り違えて書き込まないよう、見せない。
+fn remove_twins(files: &mut Vec<Found>) -> usize {
+    let key = |f: &Found| names::caseless(&f.path.to_string_lossy());
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for f in files.iter() {
+        *counts.entry(key(f)).or_default() += 1;
+    }
+    let before = files.len();
+    files.retain(|f| {
+        let alone = counts[&key(f)] == 1;
+        if !alone {
+            warn!(
+                "{} は、大文字小文字だけが違う名前のファイルがあるため、Windows では見せません。\
+                 CachyOS で名前を変えてください",
+                f.path.display()
+            );
+        }
+        alone
+    });
+    before - files.len()
 }
 
 fn walk<'s>(
@@ -112,6 +146,7 @@ fn walk<'s>(
     clean: bool,
     files: &'s Mutex<Vec<Found>>,
     errors: &'s AtomicUsize,
+    nested: &'s Mutex<Option<PathBuf>>,
 ) {
     let failed = |path: &Path, e: &dyn std::fmt::Display| {
         warn!("{} を読めません: {e}", path.display());
@@ -139,7 +174,12 @@ fn walk<'s>(
             if dir.as_os_str().is_empty() && (name == TRASH_DIR || name == WORK_DIR) {
                 continue;
             }
-            scope.spawn(move |s| walk(s, root, path, clean, files, errors));
+            if is_source(&root.join(&path)) {
+                warn!("{} は別の元フォルダなので、中の画像は見せません", path.display());
+                *nested.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+                continue;
+            }
+            scope.spawn(move |s| walk(s, root, path, clean, files, errors, nested));
         } else if kind.is_file() {
             let Some(text) = path.to_str() else {
                 if Format::from_extension(&name.to_string_lossy()).is_some() {
@@ -194,5 +234,19 @@ mod tests {
         ] {
             assert!(!is_target(name), "{name}");
         }
+    }
+
+    #[test]
+    fn 大文字小文字だけが違うパスは見せない() {
+        let found = |p: &str| Found {
+            path: p.into(),
+            size: 1,
+            mtime: 1,
+        };
+        let mut files: Vec<_> = ["a.png", "A.PNG", "b/é.png", "B/É.png", "b/a.png", "ß.png", "ss.png"]
+            .map(found)
+            .into();
+        assert_eq!(remove_twins(&mut files), 4);
+        assert_eq!(files, ["b/a.png", "ß.png", "ss.png"].map(found));
     }
 }

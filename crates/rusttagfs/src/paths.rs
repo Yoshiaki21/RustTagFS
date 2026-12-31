@@ -1,4 +1,4 @@
-//! DB・設定・ログの置き場所と、パスの見せ方。
+//! 設定・ログの置き場所と、パスの見せ方。DBは元フォルダの中に置く（`tagfs_core::db_dir`）。
 
 use std::borrow::Cow;
 use std::env;
@@ -23,6 +23,8 @@ fn base(name: &str) -> Result<PathBuf, String> {
     Ok(base.join("rusttagfs"))
 }
 
+/// 元フォルダについての、この PC での記録の置き場所。前の版は、ここに DB を置いていた。
+///
 /// `~/.local/share/rusttagfs/<元フォルダのハッシュ>/`。`source` は正規化したパス。
 #[cfg(not(windows))]
 pub fn data_dir(source: &Path) -> Result<PathBuf, String> {
@@ -30,6 +32,8 @@ pub fn data_dir(source: &Path) -> Result<PathBuf, String> {
     Ok(base("XDG_DATA_HOME", ".local/share")?.join(&hash[..16]))
 }
 
+/// 元フォルダについての、この PC での記録の置き場所。前の版は、ここに DB を置いていた。
+///
 /// `%LOCALAPPDATA%\rusttagfs\<元フォルダのハッシュ>\`。`source` は正規化したパス。
 #[cfg(windows)]
 pub fn data_dir(source: &Path) -> Result<PathBuf, String> {

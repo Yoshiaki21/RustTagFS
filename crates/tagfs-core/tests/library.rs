@@ -324,11 +324,110 @@ fn 前の版のDBを引き継ぐ() {
     drop(e.open());
     // 版1には、似た画像の表がなかった
     let conn = rusqlite::Connection::open(e.db()).unwrap();
-    conn.execute_batch("DROP TABLE compared; DROP TABLE looks; DROP TABLE decided; PRAGMA user_version = 1")
-        .unwrap();
+    conn.execute_batch(
+        "DROP TABLE compared; DROP TABLE looks; DROP TABLE decided; 
+         DROP INDEX images_caseless; ALTER TABLE images DROP COLUMN caseless; PRAGMA user_version = 1",
+    )
+    .unwrap();
     drop(conn);
     let (lib, report) = e.open();
     assert_eq!((report.images, report.read), (1, 0));
     assert!(lib.index().tag("海").is_some());
     assert!(lib.similar_known().unwrap().looks.is_empty());
+}
+
+/// 版2の Windows 版は、自作の関数を使う索引を作っていた。関数のない CachyOS 版でも書き込めること。
+#[test]
+fn 前の版のWindowsのDBも引き継ぐ() {
+    let e = Env::new();
+    e.write("a.png", &image(1, &["海"], true));
+    drop(e.open());
+    let conn = rusqlite::Connection::open(e.db()).unwrap();
+    let flags =
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("fold", 1, flags, |c| Ok(c.get::<String>(0)?.to_uppercase()))
+        .unwrap();
+    conn.execute_batch(
+        "DROP INDEX images_caseless; ALTER TABLE images DROP COLUMN caseless;
+         CREATE INDEX images_fold ON images (fold(name)); PRAGMA user_version = 2",
+    )
+    .unwrap();
+    drop(conn);
+    e.write("b.png", &image(2, &["海"], true));
+    let (lib, report) = e.open();
+    assert_eq!((report.images, report.read), (2, 1));
+    assert_eq!(tagged(&lib, "海"), ["a.png", "b.png"]);
+    assert_eq!(e.sql("SELECT caseless FROM images ORDER BY id"), ["A.PNG", "B.PNG"]);
+    assert!(
+        e.sql("SELECT name FROM sqlite_master WHERE name = 'images_fold'")
+            .is_empty()
+    );
+}
+
+/// CachyOS で並べた名前を Windows で開くと、後の方に番号が付く。
+#[test]
+fn 大文字小文字だけが違う表示名() {
+    let e = Env::new();
+    e.write("1/a.png", &image(1, &["海"], true));
+    e.write("2/b.png", &image(2, &["海"], true));
+    drop(e.open());
+    let conn = rusqlite::Connection::open(e.db()).unwrap();
+    conn.execute_batch("UPDATE images SET name = 'A.png', caseless = 'A.PNG' WHERE name = 'b.png'")
+        .unwrap();
+    drop(conn);
+    let want = if cfg!(windows) {
+        ["A (2).png", "a.png"]
+    } else {
+        ["A.png", "a.png"]
+    };
+    for _ in 0..2 {
+        let (lib, report) = e.open();
+        assert_eq!((report.images, report.read), (2, 0));
+        assert_eq!(tagged(&lib, "海"), want);
+    }
+}
+
+#[test]
+fn 元フォルダを丸ごと写しても続きから使える() {
+    let e = Env::new();
+    e.write("1/a.png", &image(1, &["海"], true));
+    e.write("2/a.png", &image(2, &["海"], true));
+    let db = |root: &Path| {
+        fs::create_dir_all(tagfs_core::db_dir(root)).unwrap();
+        tagfs_core::db_dir(root).join(tagfs_core::DB_FILE)
+    };
+    let open = |root: &Path| Library::open(root, &db(root), Path::new("exiftool"));
+    let (lib, _) = open(&e.path("")).unwrap();
+    lib.create_folder(tagfs_core::Node::Tagged, "空のタグ").unwrap();
+    drop(lib);
+    let copy = e.dir.path().join("写し");
+    copy_all(&e.path(""), &copy);
+    let (lib, report) = open(&copy).unwrap();
+    assert_eq!((report.images, report.read), (2, 0));
+    assert_eq!(all_tags(&lib), ["海", "空のタグ"]);
+    assert_eq!(tagged(&lib, "海"), ["a (2).png", "a.png"]);
+    drop(lib);
+    // 元フォルダの中にある、別の元フォルダは断る
+    copy_all(&copy, &e.path("3/中"));
+    assert!(matches!(open(&e.path("")), Err(Error::Nested(p)) if p == Path::new("3").join("中")));
+}
+
+/// 更新日時を保って写す（エクスプローラーや Dolphin と同じ）。
+fn copy_all(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let (from, to) = (entry.as_ref().unwrap().path(), to.join(entry.unwrap().file_name()));
+        if from.is_dir() {
+            copy_all(&from, &to);
+            continue;
+        }
+        fs::copy(&from, &to).unwrap();
+        let time = fs::metadata(&from).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&to)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
 }

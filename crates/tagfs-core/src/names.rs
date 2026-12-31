@@ -10,14 +10,16 @@ use crate::is_target;
 /// 表示名を比べるための値。Windows では、大文字小文字だけが違う名前を同じものとみなす。
 pub(crate) fn fold(name: &str) -> Cow<'_, str> {
     if cfg!(windows) {
-        Cow::Owned(upper(name))
+        Cow::Owned(caseless(name))
     } else {
         Cow::Borrowed(name)
     }
 }
 
+/// 大文字小文字の違いをなくした名前。どちらの OS でも同じ値になる。
+///
 /// Windows と同じように、1文字が1文字に対応する場合だけ大文字にする（`ß` は `SS` にしない）。
-fn upper(name: &str) -> String {
+pub(crate) fn caseless(name: &str) -> String {
     let one = |c: char| {
         let mut up = c.to_uppercase();
         match (up.next(), up.next()) {
@@ -91,7 +93,7 @@ mod tests {
 
     #[test]
     fn 名前を比べる() {
-        assert_eq!(upper("aé海ß.Png"), "AÉ海ß.PNG");
+        assert_eq!(caseless("aé海ß.Png"), "AÉ海ß.PNG");
         assert_eq!(fold("a.png") == fold("A.PNG"), cfg!(windows));
     }
 

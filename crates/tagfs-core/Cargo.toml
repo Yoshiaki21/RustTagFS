@@ -25,5 +25,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 libc.workspace = true
+rusqlite = { workspace = true, features = ["functions"] }
 tagfs-meta = { workspace = true, features = ["testimg"] }
 tempfile.workspace = true

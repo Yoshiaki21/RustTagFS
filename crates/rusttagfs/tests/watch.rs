@@ -224,14 +224,26 @@ fn 書いている途中の画像には触らない() {
 #[test]
 fn すべて見えなくなっても記録を残す() {
     let mut e = setup();
-    fs::rename(e.src(""), e.dir.path().join("away")).unwrap();
-    fs::create_dir(e.src("")).unwrap();
+    let away = e.dir.path().join("away");
+    // Windows では、マウント中はDBを開いているので、元フォルダそのものは動かせない
+    let images = |dir: &std::path::Path| names(dir).into_iter().filter(|n| !n.starts_with('.'));
+    if cfg!(windows) {
+        fs::create_dir(&away).unwrap();
+        images(&e.src("")).for_each(|n| fs::rename(e.src(&n), away.join(&n)).unwrap());
+    } else {
+        fs::rename(e.src(""), &away).unwrap();
+        fs::create_dir(e.src("")).unwrap();
+    }
     let old = Instant::now() + Duration::from_secs(3);
     until("消えたとみなす時間が過ぎる", || Instant::now() > old);
     assert_eq!(names(&e.mnt("タグあり/A")), ["a.png", "b.png"]);
     e.stop("-TERM");
-    fs::remove_dir_all(e.src("")).unwrap();
-    fs::rename(e.dir.path().join("away"), e.src("")).unwrap();
+    if cfg!(windows) {
+        images(&away).for_each(|n| fs::rename(away.join(&n), e.src(&n)).unwrap());
+    } else {
+        fs::remove_dir_all(e.src("")).unwrap();
+        fs::rename(&away, e.src("")).unwrap();
+    }
     e.mount();
     assert_eq!(names(&e.mnt("タグあり/B")), ["b.png"]);
     e.stop("-TERM");
@@ -305,10 +317,10 @@ fn 設定とログと控え() {
     let data = e.dir.path().join("data").join("rusttagfs");
     let config = data.join("config.toml");
     let find = |suffix: &str| files(&data).into_iter().filter(|n| n.ends_with(suffix)).count();
-    assert_eq!((find(".log"), find("backup/tagfs-2000-01-01.db")), (1, 0));
+    assert_eq!((find(".log"), find(".db")), (1, 0));
     // 2回目の起動で控えを取る。古い控えは7つまで残す
-    let db = files(&data).into_iter().find(|n| n.ends_with("tagfs.db")).unwrap();
-    let backup = std::path::Path::new(&db).parent().unwrap().join("backup");
+    assert!(e.src(".rusttagfs/db/tagfs.db").exists());
+    let backup = e.src(".rusttagfs/db/backup");
     fs::create_dir(&backup).unwrap();
     for i in 1..=9 {
         fs::write(backup.join(format!("tagfs-2000-01-0{i}.db")), b"x").unwrap();

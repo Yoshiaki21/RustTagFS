@@ -1,5 +1,7 @@
 //! 索引・DB・タグ規則・取り込み・操作の判断。OSに依存しない。
 
+use std::path::{Path, PathBuf};
+
 mod db;
 mod index;
 mod library;
@@ -14,7 +16,7 @@ mod upload;
 mod view;
 mod watch;
 
-pub use db::{Db, backup as backup_db};
+pub use db::{Db, backup as backup_db, copy as copy_db};
 pub use index::{Folder, Image, ImageId, Index, TagId};
 pub use library::{Library, Listener, StartReport};
 pub use ops::OpError;
@@ -28,8 +30,22 @@ pub use watch::Watcher;
 
 /// 元フォルダの直下に置く、本ソフトの作業用フォルダ
 pub const WORK_DIR: &str = ".rusttagfs";
+/// DBのファイル名
+pub const DB_FILE: &str = "tagfs.db";
 /// 削除した画像の移動先
 pub const TRASH_DIR: &str = ".trash";
+
+/// この元フォルダのDB・控え・二重起動を防ぐ印を置く場所。
+///
+/// 元フォルダごと写せば、写した先でも続きから使えるように、中に置く。
+pub fn db_dir(root: &Path) -> PathBuf {
+    root.join(WORK_DIR).join("db")
+}
+
+/// 元フォルダとして使われているフォルダか。
+pub fn is_source(dir: &Path) -> bool {
+    db_dir(dir).join(DB_FILE).exists()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -44,6 +60,12 @@ pub enum Error {
          ドライブが接続されているか確認してください"
     )]
     SourceEmpty(usize),
+    #[error(
+        "{} は、別の元フォルダとして使われています。画像が二重に見えるため、\
+         元フォルダの外へ移してください",
+        .0.display()
+    )]
+    Nested(PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
