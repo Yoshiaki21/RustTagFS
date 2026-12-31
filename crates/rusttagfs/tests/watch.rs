@@ -121,6 +121,38 @@ fn 外部での移動と改名() {
 }
 
 #[test]
+fn まとめて移動しても名前が重ならない() {
+    let mut e = setup();
+    for i in 0..6 {
+        e.write(&format!("old/{i}.png"), &image(40 + i, &["M"], true));
+    }
+    shows(
+        &e,
+        "タグあり/M",
+        &["0.png", "1.png", "2.png", "3.png", "4.png", "5.png"],
+    );
+    // 別々のフォルダの同じ名前へ移す。空いた名前は、ほかの画像が使える
+    for i in 0..5 {
+        fs::create_dir_all(e.src(&format!("new{i}"))).unwrap();
+        fs::rename(e.src(&format!("old/{i}.png")), e.src(&format!("new{i}/z.png"))).unwrap();
+    }
+    fs::rename(e.src("old/5.png"), e.src("new5.png")).unwrap();
+    let want = ["new5.png", "z (2).png", "z (3).png", "z (4).png", "z (5).png", "z.png"];
+    shows(&e, "タグあり/M", &want);
+    for n in want {
+        let path = e.mnt("タグあり/M").join(n);
+        until("移動先で読める", || fs::read(&path).is_ok());
+    }
+    e.stop("-TERM");
+    let log = log(&e);
+    assert_eq!(log.matches("外部で移動されました").count(), 6, "{log}");
+    // 名前は記録に残り、次の起動でも変わらない
+    e.mount();
+    assert_eq!(names(&e.mnt("タグあり/M")), want);
+    e.stop("-TERM");
+}
+
+#[test]
 fn 外部での編集で消えたタグを書き戻す() {
     let mut e = setup();
     let edited = png(80, 60, 20, 8192, &[]);

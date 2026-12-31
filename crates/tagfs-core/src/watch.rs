@@ -18,7 +18,7 @@ use tracing::{debug, error, info, warn};
 use crate::index::{Image, ImageId};
 use crate::library::{decide, pair_moves};
 use crate::ops::{Change, OpError};
-use crate::queue::{SETTLE, is_recent};
+use crate::queue::{ImageLock, SETTLE, is_recent};
 use crate::scan::{Found, find, real_path, scan_dir};
 use crate::{Library, Node, TRASH_DIR, WORK_DIR, names};
 
@@ -258,22 +258,20 @@ impl Watch {
                 .collect();
             pair_moves(&gone, &new.iter().collect::<Vec<_>>())
         };
-        new.retain(|f| {
-            let Some(id) = pairs.get(&f.path) else {
-                return true;
-            };
-            match library.moved_outside(*id, f) {
-                Ok(true) => {
-                    self.missing.remove(id);
-                    false
-                }
-                Ok(false) => true,
+        let moves: Vec<_> = new.iter().filter_map(|f| Some((*pairs.get(&f.path)?, f))).collect();
+        let mut done = HashSet::new();
+        for part in moves.chunks(CHUNK) {
+            match library.moved_outside(part) {
+                Ok(ids) => done.extend(ids),
                 Err(e) => {
-                    error!("{} への移動を反映できません: {e}", f.path.display());
-                    true
+                    for (_, f) in part {
+                        error!("{} への移動を反映できません: {e}", f.path.display());
+                    }
                 }
             }
-        });
+        }
+        self.missing.retain(|id, _| !done.contains(id));
+        new.retain(|f| !pairs.get(&f.path).is_some_and(|id| done.contains(id)));
     }
 
     fn remove_missing(&mut self) {
@@ -415,7 +413,7 @@ impl Library {
                     Some((_, i, _)) => i.name.to_string(),
                     None => {
                         let file = r.found.path.file_name().unwrap_or_default().to_string_lossy();
-                        unused_name(&tx, &file)?
+                        unused_name(&tx, &HashMap::new(), &file)?
                     }
                 };
                 if let Some((id, i, waiting)) = &hidden
@@ -464,53 +462,77 @@ impl Library {
         Ok(again)
     }
 
-    /// 外部での移動・改名。違っていれば何もせずに偽を返す。
-    fn moved_outside(&self, id: ImageId, to: &Found) -> Result<bool> {
-        let _lock = self.queue.lock(id);
+    /// 外部での移動・改名をまとめて反映する。反映したものを返す。調べた後に変わっていたものは飛ばす。
+    ///
+    /// 1枚ずつ確定するとディスクへの同期を毎回待つので、フォルダごとの移動に時間がかかる。
+    fn moved_outside(&self, moves: &[(ImageId, &Found)]) -> Result<HashSet<ImageId>> {
+        let mut moves = moves.to_vec();
+        let _locks = self.lock_all(moves.iter().map(|(id, _)| *id).collect());
         let mut db = self.db();
-        let Some(old) = self.index().image(id).cloned() else {
-            return Ok(false);
-        };
-        let same = (old.size, old.mtime) == (to.size, to.mtime);
-        if !same || !self.still(to) || real_path(self.root(), &old.path).is_some_and(|p| p == old.path) {
-            return Ok(false);
+        {
+            let wanted: HashSet<&Path> = moves.iter().map(|(_, f)| &*f.path).collect();
+            let index = self.index();
+            let known: HashSet<&Path> = index
+                .images()
+                .map(|(_, i)| &*i.path)
+                .filter(|p| wanted.contains(p))
+                .collect();
+            moves.retain(|(_, f)| !known.contains(&*f.path));
         }
-        if self.index().images().any(|(_, i)| i.path == to.path) {
-            return Ok(false);
-        }
-        let file = to.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        // フォルダだけが変わったなら、付いていた番号もそのままにする
-        let keep = old.path.file_name().is_some_and(|n| *n == *file) || *old.name == *file;
+        let mut changes = Vec::new();
         let tx = db.transaction()?;
-        if tx.image_at(&to.path)?.is_some() {
-            return Ok(false);
+        // まだDBに書いていない、この回での名前の変化。使われるようになったら真、空いたら偽
+        let mut names: HashMap<String, bool> = HashMap::new();
+        for (id, to) in moves {
+            let Some(old) = self.index().image(id).cloned() else {
+                continue;
+            };
+            let same = (old.size, old.mtime) == (to.size, to.mtime);
+            if !same || !self.still(to) || real_path(self.root(), &old.path).is_some_and(|p| p == old.path) {
+                continue;
+            }
+            if tx.image_at(&to.path)?.is_some() {
+                continue;
+            }
+            let file = to.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            // フォルダだけが変わったなら、付いていた番号もそのままにする
+            let keep = old.path.file_name().is_some_and(|n| *n == *file) || *old.name == *file;
+            // 大文字小文字だけの変更なら、自分の名前とは重ならない
+            let same_name = names::fold(&old.name) == names::fold(&file);
+            let name = if keep {
+                old.name.clone()
+            } else if same_name {
+                file.into()
+            } else {
+                unused_name(&tx, &names, &file)?.into()
+            };
+            names.insert(names::fold(&old.name).into_owned(), false);
+            names.insert(names::fold(&name).into_owned(), true);
+            let new = Image {
+                path: to.path.clone(),
+                name,
+                ..old.clone()
+            };
+            changes.push(Change { id, old, new });
         }
-        // 大文字小文字だけの変更なら、自分の名前とは重ならない
-        let same_name = names::fold(&old.name) == names::fold(&file);
-        let name = if keep {
-            old.name.clone()
-        } else if same_name {
-            file.into()
-        } else {
-            unused_name(&tx, &file)?.into()
-        };
         drop(tx);
-        let new = Image {
-            path: to.path.clone(),
-            name,
-            ..old.clone()
-        };
-        info!(target: "operation", "外部で移動されました: {} → {}", old.path.display(), new.path.display());
-        self.apply(&mut db, vec![Change { id, old, new }], |_| Ok(()))?;
-        Ok(true)
+        for c in &changes {
+            info!(target: "operation", "外部で移動されました: {} → {}", c.old.path.display(), c.new.path.display());
+        }
+        let ids = changes.iter().map(|c| c.id).collect();
+        self.apply(&mut db, changes, |_| Ok(()))?;
+        Ok(ids)
+    }
+
+    /// 複数の画像を占有する。使うのは監視のスレッドだけなので、互いに待ち合うことはない。
+    fn lock_all(&self, mut ids: Vec<ImageId>) -> Vec<ImageLock<'_>> {
+        ids.sort_unstable();
+        ids.into_iter().map(|id| self.queue.lock(id)).collect()
     }
 
     /// 外部で消された画像の記録を消す。`more` は、このほかに見つからない枚数。
     fn removed_outside(&self, ids: &[ImageId], more: usize) -> Result<Removed> {
-        // 複数の画像を同時に占有するのはここだけなので、互いに待ち合うことはない
-        let mut ids = ids.to_vec();
-        ids.sort_unstable();
-        let _locks: Vec<_> = ids.iter().map(|id| self.queue.lock(*id)).collect();
+        let _locks = self.lock_all(ids.to_vec());
         let mut db = self.db();
         let (mut gone, mut back) = (Vec::new(), Vec::new());
         {
@@ -580,11 +602,16 @@ fn is_gone(e: &std::io::Error) -> bool {
     matches!(e.kind(), NotFound | NotADirectory)
 }
 
-fn unused_name(tx: &crate::db::Tx, name: &str) -> crate::Result<String> {
-    if !tx.has_name(name)? {
+/// 使われていない表示名。`changed` は、まだDBに書いていない変化（鍵は `names::fold`、使われていれば真）。
+fn unused_name(tx: &crate::db::Tx, changed: &HashMap<String, bool>, name: &str) -> crate::Result<String> {
+    let used = |n: &str| match changed.get(&*names::fold(n)) {
+        Some(used) => Ok(*used),
+        None => tx.has_name(n),
+    };
+    if !used(name)? {
         return Ok(name.to_owned());
     }
-    Ok(names::unique(name, |n| tx.has_name(n).unwrap_or(true)))
+    Ok(names::unique(name, |n| used(n).unwrap_or(true)))
 }
 
 #[cfg(test)]

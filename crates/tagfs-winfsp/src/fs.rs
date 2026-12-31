@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tagfs_core::{Attr, FolderId, Library, Node, OpError, OpenFile, OpenMark};
-use tracing::error;
+use tracing::{debug, error};
 use windows::Win32::Foundation::{
     HLOCAL, LocalFree, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
     STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
@@ -108,8 +108,11 @@ fn denied<T>() -> Result<T> {
 }
 
 fn status(what: &str, e: OpError) -> FspError {
-    if let OpError::Io(_) | OpError::Other(_) = e {
-        error!("{what}に失敗しました: {e}");
+    match &e {
+        // 外部で消されたか移動された。監視が反映するまでの間に開かれただけなので、異常ではない
+        OpError::Io(e) if e.kind() == io::ErrorKind::NotFound => debug!("{what}に失敗しました: {e}"),
+        OpError::Io(_) | OpError::Other(_) => error!("{what}に失敗しました: {e}"),
+        _ => {}
     }
     match e {
         OpError::NotFound => STATUS_OBJECT_NAME_NOT_FOUND.into(),
