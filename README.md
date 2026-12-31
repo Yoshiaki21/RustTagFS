@@ -102,7 +102,7 @@ systemctl --user stop rusttagfs             # 止める
 
 - [WinFsp](https://winfsp.dev/) 2.2 以降（インストール時に Developer の項目も選ぶ）。移行と似た画像の整理だけなら、実行には要らない
 - Rust 1.96 以上、Visual Studio Build Tools（「C++によるデスクトップ開発」）、LLVM
-- [ExifTool](https://exiftool.org/)
+- [ExifTool](https://exiftool.org/)（なくても動くが、入れておくのがおすすめ）。タグはふつう RustTagFS が直接書く。XMP が2つ以上ある、壊れているなど、直接書けない構造の画像にだけ使う
 
 ```powershell
 git clone https://github.com/Yoshiaki21/RustTagFS.git
@@ -225,6 +225,7 @@ rusttagfs similar --scan-only ~/画像   # 組の数だけを表示する。画�
 | 元フォルダに画像が1枚もありませんが… | ドライブがつながっているか確かめる。タグの記録は残っている |
 | 消した画像を戻したい | 元フォルダの `.trash/` から、マウント先か元フォルダへ戻す。マウント先へ入れると、入れたフォルダのタグだけが付く |
 | 画像を入れたのに現れない | 元フォルダの `.rusttagfs/failed/` と、ログを見る |
+| ログに「タグを書けません」と出る、`migrate` で写せない画像がある | ExifTool を入れていなければ、入れると直るかもしれない。直接書けない構造の画像に使うため。入れた後は、マウントか `migrate` をやり直す。書けなかったタグは記録に残っていて、次のマウントで書かれる |
 | どこにも現れない画像がある | タグ名の規則に合わないタグだけを持つ画像は表示しない。枚数は起動時に出る |
 
 ## タグの保存
