@@ -3,7 +3,7 @@
 mod config;
 mod log;
 mod migrate;
-#[cfg(target_os = "linux")]
+#[cfg_attr(windows, path = "mount_windows.rs")]
 mod mount;
 mod open;
 mod paths;
@@ -37,7 +37,8 @@ enum Command {
     Mount {
         /// 画像が入っている元フォルダ
         source: PathBuf,
-        /// マウント先（空のフォルダ）
+        #[cfg_attr(not(windows), doc = "マウント先（空のフォルダ）")]
+        #[cfg_attr(windows, doc = "マウント先（使われていないドライブ文字。例: T:）")]
         mount_point: PathBuf,
     },
     /// ジャンル別フォルダから、新しい元フォルダを作る（現在のフォルダは変更しない）
@@ -86,10 +87,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
     // 終わるまで持ち続ける。破棄すると、残りのログを書いて閉じる
     let _log = log::start(&paths::log_dir()?, config.log);
     let result = match args.command {
-        #[cfg(target_os = "linux")]
         Command::Mount { source, mount_point } => mount::run(&source, &mount_point, &config),
-        #[cfg(not(target_os = "linux"))]
-        Command::Mount { .. } => Err("このOSでは、まだマウントできません".into()),
         Command::Migrate {
             current,
             source,

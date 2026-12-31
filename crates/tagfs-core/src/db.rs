@@ -11,10 +11,13 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
+#[cfg(windows)]
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tagfs_meta::{Format, ImageInfo};
 
 use crate::index::{Image, ImageId, TagId};
+use crate::names::fold;
 use crate::similar::{Compared, Known, Looks, hash_bytes, hash_from};
 use crate::{Error, Result, TagName};
 
@@ -102,6 +105,13 @@ pub(crate) struct Loaded {
     pub pending: HashSet<ImageId>,
 }
 
+/// 表示名で探す条件。Windows では大文字小文字を区別しない
+const NAMED: &str = if cfg!(windows) {
+    "SELECT 1 FROM images WHERE fold(name) = ?1"
+} else {
+    "SELECT 1 FROM images WHERE name = ?1"
+};
+
 /// 残しておく控えの数
 const BACKUPS: usize = 7;
 
@@ -147,6 +157,13 @@ impl Db {
     }
 
     fn prepare(mut conn: Connection) -> Result<Self> {
+        #[cfg(windows)]
+        conn.create_scalar_function(
+            "fold",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |c| Ok(fold(c.get_raw(0).as_str()?).into_owned()),
+        )?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // 応答した時点でディスクに届いているようにする。タグの最新の状態はDBにしかないため
         conn.pragma_update(None, "synchronous", "FULL")?;
@@ -165,6 +182,9 @@ impl Db {
             }
             v => return Err(Error::NewerDb(v)),
         }
+        // 大文字小文字を区別せずに、使われている名前を探すため
+        #[cfg(windows)]
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS images_fold ON images (fold(name))")?;
         Ok(Self { conn })
     }
 
@@ -333,10 +353,7 @@ impl Db {
 
     /// この表示名が使われているか。今回見せていない画像も数える。
     pub(crate) fn has_name(&self, name: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT 1 FROM images WHERE name = ?1")?
-            .exists([name])?)
+        Ok(self.conn.prepare_cached(NAMED)?.exists([fold(name)])?)
     }
 
     /// 画像情報。読めなかった画像では `None`。
@@ -534,10 +551,7 @@ impl Tx<'_> {
 
     /// この表示名が使われているか。今回見せていない画像も数える。
     pub fn has_name(&self, name: &str) -> Result<bool> {
-        Ok(self
-            .0
-            .prepare_cached("SELECT 1 FROM images WHERE name = ?1")?
-            .exists([name])?)
+        Ok(self.0.prepare_cached(NAMED)?.exists([fold(name)])?)
     }
 
     /// 前に読んだとき、本ソフトの印があったか。
@@ -578,10 +592,11 @@ impl Tx<'_> {
         Ok(Some((id, image, waiting)))
     }
 
-    /// 使われている表示名のすべて。
+    /// 使われている表示名のすべて（`fold` した値）。
     pub fn names(&self) -> Result<HashSet<String>> {
         let mut q = self.0.prepare("SELECT name FROM images")?;
-        Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        let rows = q.query_map([], |r| Ok(fold(r.get_ref(0)?.as_str()?).into_owned()))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// 名前とパスを、ほかと重ならない仮の値にする。続けて `moved` を呼ぶこと。

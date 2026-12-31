@@ -10,7 +10,7 @@ use tagfs_fuse::Mounted;
 use tracing::error;
 
 use crate::config::Config;
-use crate::open::{open_library, say};
+use crate::open::{announce, open_library, say};
 
 pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), String> {
     let (source, mount_point) = check(source, mount_point)?;
@@ -62,24 +62,7 @@ pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), Str
             }
         }
     });
-    if report.leftovers > 0 {
-        say(
-            io::stderr(),
-            &format!(
-                "前回の書き込みの途中で残ったファイル {} 個を {} へ移しました",
-                report.leftovers,
-                source.join(".rusttagfs/failed").display()
-            ),
-        );
-    }
-    say(
-        io::stdout(),
-        &format!(
-            "マウントしました: {}（画像 {} 枚）",
-            mount_point.display(),
-            report.images
-        ),
-    );
+    announce(&source, &mount_point, &report);
     let receiving = library.clone();
     std::thread::spawn(move || {
         let result = mounted.run();

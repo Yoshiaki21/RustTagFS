@@ -11,6 +11,7 @@ use tracing::{info, warn};
 
 use crate::db::{Db, Loaded, Record};
 use crate::index::{Image, ImageId, Index};
+use crate::names::fold;
 use crate::queue::{Queue, SETTLE, is_recent};
 use crate::scan::{Found, scan};
 use crate::upload::{self, Uploads};
@@ -131,7 +132,7 @@ impl Library {
             let mut used: HashSet<String> = tx.names()?;
             for (id, _) in &moves {
                 if let Some(i) = images.get(id) {
-                    used.remove(&*i.name);
+                    used.remove(&*fold(&i.name));
                 }
             }
             let wanted = moves
@@ -319,15 +320,15 @@ fn assign_names<'a>(paths: impl Iterator<Item = &'a PathBuf>, used: &mut HashSet
                 .unwrap_or_default()
         })
         .collect();
-    let free: Vec<bool> = wanted.iter().map(|n| used.insert(n.clone())).collect();
+    let free: Vec<bool> = wanted.iter().map(|n| used.insert(fold(n).into_owned())).collect();
     let mut out = Vec::with_capacity(wanted.len());
     for (name, free) in wanted.into_iter().zip(free) {
         let name = if free {
             name
         } else {
-            names::unique(&name, |n| used.contains(n))
+            names::unique(&name, |n| used.contains(&*fold(n)))
         };
-        used.insert(name.clone());
+        used.insert(fold(&name).into_owned());
         out.push(name);
     }
     out

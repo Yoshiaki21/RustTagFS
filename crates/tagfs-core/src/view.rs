@@ -59,6 +59,55 @@ impl Node {
     }
 }
 
+const IMAGE_BITS: u32 = 38;
+const TAG_BITS: u32 = 24;
+/// 種類を表す最上位の2ビット
+const TAG: u64 = 1 << 62;
+const IMAGE: u64 = 2 << 62;
+const UPLOAD: u64 = 3 << 62;
+
+/// OS に見せる番号（inode など）。番号だけから元に戻せるので、対応表を持たない。
+/// 「フォルダ × 画像」ごとに別の番号になる。画像とタグの番号はDBで使い回さないので、この番号も使い回されない。
+impl Node {
+    /// 桁に収まらない番号は `None`（画像2700億枚、タグ1600万個まで）。
+    pub fn number(self) -> Option<u64> {
+        let tag_number = |folder| match folder {
+            FolderId::Untagged => Some(0),
+            FolderId::Tag(t) => u64::try_from(t).ok().filter(|t| (1..1 << TAG_BITS).contains(t)),
+        };
+        Some(match self {
+            Self::Root => 1,
+            Self::Tagged => 2,
+            Self::Folder(FolderId::Untagged) => 3,
+            Self::Folder(folder) => TAG | tag_number(folder)?,
+            Self::Image(folder, image) => {
+                let image = u64::try_from(image).ok().filter(|i| *i < 1 << IMAGE_BITS)?;
+                IMAGE | tag_number(folder)? << IMAGE_BITS | image
+            }
+            Self::Upload(id) => UPLOAD | id,
+        })
+    }
+
+    pub fn from_number(number: u64) -> Option<Self> {
+        let low = |bits: u32, v: u64| (v & ((1 << bits) - 1)) as i64;
+        match number {
+            1 => Some(Self::Root),
+            2 => Some(Self::Tagged),
+            3 => Some(Self::Folder(FolderId::Untagged)),
+            n if n & UPLOAD == UPLOAD => Some(Self::Upload(n & !UPLOAD)),
+            n if n & IMAGE != 0 => {
+                let folder = match low(TAG_BITS, n >> IMAGE_BITS) {
+                    0 => FolderId::Untagged,
+                    t => FolderId::Tag(t),
+                };
+                Some(Self::Image(folder, low(IMAGE_BITS, n)))
+            }
+            n if n & TAG != 0 => Some(Self::Folder(FolderId::Tag(low(TAG_BITS, n)))),
+            _ => None,
+        }
+    }
+}
+
 impl Image {
     /// この画像が現れるフォルダ。
     pub fn folders(&self) -> Vec<FolderId> {
@@ -104,11 +153,20 @@ impl Index {
                 UNTAGGED => Some(Node::Folder(FolderId::Untagged)),
                 _ => None,
             },
-            // 前後の空白と NFC の違いは作成時と同じように吸収する。大文字小文字だけが違う名前は受け付けない
+            // 前後の空白と NFC の違いは作成時と同じように吸収する。大文字小文字だけが違う名前は、
+            // Windows でだけ受け付ける
             Node::Tagged => self
                 .tag(name)
-                .filter(|id| TagName::parse(name).is_ok_and(|n| self.tag_name(*id).is_some_and(|t| **t == *n.as_str())))
+                .filter(|id| {
+                    cfg!(windows)
+                        || TagName::parse(name).is_ok_and(|n| self.tag_name(*id).is_some_and(|t| **t == *n.as_str()))
+                })
                 .map(|id| Node::Folder(FolderId::Tag(id))),
+            // 表は大文字小文字を区別して並んでいるので、Windows では全体の表で探す
+            Node::Folder(id) if cfg!(windows) => self
+                .image_named(name)
+                .filter(|i| self.image(*i).is_some_and(|image| image.is_in(id)))
+                .map(|image| Node::Image(id, image)),
             Node::Folder(id) => self.folder(id)?.get(name).map(|image| Node::Image(id, image)),
             Node::Image(..) | Node::Upload(_) => None,
         }
@@ -159,5 +217,36 @@ impl Index {
             }),
             Node::Upload(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn 番号は元に戻せて重ならない() {
+        let (tag, image) = ((1 << TAG_BITS) - 1, (1 << IMAGE_BITS) - 1);
+        let folders = [
+            FolderId::Untagged,
+            FolderId::Tag(1),
+            FolderId::Tag(2),
+            FolderId::Tag(tag),
+        ];
+        let mut nodes = vec![Node::Root, Node::Tagged, Node::Upload(1), Node::Upload(1 << 40)];
+        for f in folders {
+            nodes.push(Node::Folder(f));
+            nodes.extend([1, 2, 3, image].map(|i| Node::Image(f, i)));
+        }
+        let numbers: HashSet<_> = nodes.iter().map(|n| n.number().unwrap()).collect();
+        assert_eq!(numbers.len(), nodes.len());
+        for n in nodes {
+            assert_eq!(Node::from_number(n.number().unwrap()), Some(n));
+        }
+        assert_eq!(Node::Image(FolderId::Untagged, image + 1).number(), None);
+        assert_eq!(Node::Folder(FolderId::Tag(tag + 1)).number(), None);
+        assert_eq!(Node::from_number(4), None);
     }
 }

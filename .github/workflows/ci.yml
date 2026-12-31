@@ -15,12 +15,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features --locked
       - run: cargo test --workspace --all-features --locked
-  # core・meta・similar は Windows 向けにもコンパイルできる状態を保つ
+  # WinFsp はビルドにも要る（ヘッダーと取り込みライブラリを読むため）
   windows:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: choco install exiftool -y --no-progress
-      - run: cargo test -p tagfs-core -p tagfs-meta -p tagfs-similar -p rusttagfs --all-features --locked
+      - run: choco install exiftool winfsp -y --no-progress
+      - run: cargo test -p tagfs-core -p tagfs-meta -p tagfs-similar -p tagfs-winfsp -p rusttagfs --all-features --locked

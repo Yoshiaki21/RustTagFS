@@ -1,5 +1,4 @@
-//! 実際にマウントして確かめる。/dev/fuse と fusermount3 が必要。
-#![cfg(target_os = "linux")]
+//! 実際にマウントして確かめる。Linux では /dev/fuse と fusermount3、Windows では WinFsp が必要。
 #![allow(non_snake_case)]
 
 mod common;
@@ -7,10 +6,11 @@ mod common;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
+#[cfg(windows)]
+use common::trash;
 use common::{Env, names};
 use tagfs_meta::testimg::{jpeg, jpeg_xmp, png, png_xmp, xmp};
 
@@ -40,12 +40,22 @@ fn 一覧と中身と属性() {
     let time = |p: PathBuf| fs::metadata(p).unwrap().modified().unwrap();
     assert_eq!(
         time(e.mnt("タグあり/海/a.png")),
-        UNIX_EPOCH + Duration::from_nanos(1_767_323_045_123_456_789)
+        // Windows の時刻は100ナノ秒単位
+        UNIX_EPOCH
+            + Duration::from_nanos(if cfg!(windows) {
+                1_767_323_045_123_456_700
+            } else {
+                1_767_323_045_123_456_789
+            })
     );
     assert_eq!(time(e.mnt("タグあり/海/b.jpg")), time(e.src("sub/b.jpg")));
     // 同じ画像でも、フォルダが違えば inode が違う
-    let inode = |p: &str| fs::metadata(e.mnt(p)).unwrap().ino();
-    assert_ne!(inode("タグあり/海/a.png"), inode("タグあり/風景/a.png"));
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |p: &str| fs::metadata(e.mnt(p)).unwrap().ino();
+        assert_ne!(inode("タグあり/海/a.png"), inode("タグあり/風景/a.png"));
+    }
     for missing in ["x", "タグあり/x", "タグあり/海/x.png", "タグなし/a.png", ".Trash-1000"] {
         assert_eq!(
             fs::metadata(e.mnt(missing)).unwrap_err().kind(),
@@ -101,6 +111,7 @@ fn 複数のスレッドから同時に読む() {
     e.stop("-TERM");
 }
 
+#[cfg(not(windows))]
 #[test]
 fn 開いたままのファイルがあっても終了する() {
     let mut e = Env::new();
@@ -118,6 +129,7 @@ fn 開いたままのファイルがあっても終了する() {
     assert_eq!(m.subjects, ["山"]);
 }
 
+#[cfg(not(windows))]
 #[test]
 fn 危険な組み合わせは拒否する() {
     let mut e = Env::new();
@@ -138,4 +150,158 @@ fn 危険な組み合わせは拒否する() {
     // 止めた後は、もう一度起動できる
     e.mount();
     e.stop("-TERM");
+}
+
+#[test]
+fn 書き戻しを待っている画像も正しい大きさで読める() {
+    let mut e = Env::new();
+    let plain = png(8, 8, 1, 100, &[]);
+    e.write("a.png", &png(8, 8, 1, 100, &[png_xmp(&xmp(&["海"], true, ""), false)]));
+    e.mount();
+    e.stop("-TERM");
+    // 編集で消えたタグは、起動した後に書き戻される。日時が新しいと2秒待つので、古くしておく
+    e.write("a.png", &plain);
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let file = File::options().write(true).open(e.src("a.png")).unwrap();
+    file.set_modified(old).unwrap();
+    drop(file);
+    e.mount();
+    let mut file = File::open(e.mnt("タグあり/海/a.png")).unwrap();
+    let size = file.metadata().unwrap().len();
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).unwrap();
+    assert!(data.len() > plain.len());
+    assert_eq!(size, data.len() as u64);
+    assert_eq!(fs::read(e.src("a.png")).unwrap(), data);
+    drop(file);
+    e.stop("-TERM");
+    let m = tagfs_meta::read_metadata(&e.src("a.png")).unwrap();
+    assert_eq!(m.subjects, ["海"]);
+}
+
+#[cfg(windows)]
+mod windows_only {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use super::*;
+
+    /// 開いているものの、ドライブ名を除いたパス。ドライブ名を含むパスは、管理者の権限でマウントしないと答えられない。
+    fn final_path(file: &File) -> String {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NONE};
+        let mut buf = [0; 512];
+        // SAFETY: ハンドルと書き込み先は、呼び出しが終わるまで有効
+        let n = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, VOLUME_NAME_NONE) };
+        String::from_utf16(&buf[..n as usize]).unwrap()
+    }
+
+    #[test]
+    fn 大文字小文字を区別しない() {
+        let mut e = Env::new();
+        let tags = |t: &str| vec![jpeg_xmp(&xmp(&[t], true, ""))];
+        let (a, b) = (jpeg(8, 8, 1, 100, &tags("Sky")), jpeg(8, 8, 2, 100, &tags("Sky")));
+        e.write("1/a.jpg", &a);
+        e.write("2/A.JPG", &b);
+        e.mount();
+        let got = names(&e.mnt("タグあり/sky"));
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.iter().any(|n| n.to_lowercase() == "a (2).jpg"), "{got:?}");
+        let read = |n: &str| fs::read(e.mnt("タグあり/SKY").join(n)).unwrap();
+        assert_eq!(read("A.jpg"), read("a.JPG"));
+        let mut both = [read("a.jpg"), read("A (2).jpg")];
+        both.sort();
+        let mut want = [a, b];
+        want.sort();
+        assert!(both == want);
+        // 開いたものの名前は、本当の大文字小文字で答える
+        let open = File::open(e.mnt("タグあり/sKY/a.JPG")).unwrap();
+        let real = final_path(&open);
+        assert!(
+            real.starts_with(r"\タグあり\Sky\") && got.contains(&real.rsplit('\\').next().unwrap().to_owned()),
+            "{real}"
+        );
+        e.stop("");
+    }
+
+    #[test]
+    fn 変更は受け付けない() {
+        let mut e = Env::new();
+        let data = png(8, 8, 1, 100, &[png_xmp(&xmp(&["海"], true, ""), false)]);
+        e.write("a.png", &data);
+        e.mount();
+        let a = e.mnt("タグあり/海/a.png");
+        assert!(fs::remove_file(&a).is_err());
+        assert!(fs::write(&a, b"x").is_err());
+        assert!(fs::write(e.mnt("タグなし/b.png"), &data).is_err());
+        assert!(fs::write(e.mnt("b.png"), &data).is_err());
+        assert!(fs::create_dir(e.mnt("タグあり/山")).is_err());
+        assert!(fs::rename(&a, e.mnt("タグなし/a.png")).is_err());
+        assert!(fs::remove_dir_all(e.mnt("タグあり/海")).is_err());
+        // 閉じたら消すように頼んで開いても、消えない
+        const DELETE: u32 = 0x0001_0000;
+        const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        let opened = File::options()
+            .access_mode(DELETE)
+            .custom_flags(DELETE_ON_CLOSE)
+            .open(&a);
+        drop(opened);
+        assert_eq!(fs::read(&a).unwrap(), data);
+        e.stop("");
+        assert_eq!(fs::read(e.src("a.png")).unwrap(), data);
+        assert!(trash(&e).is_empty());
+    }
+
+    #[test]
+    fn 開いたままのファイルがあっても終了する() {
+        let mut e = Env::new();
+        e.write("a.png", &png(8, 8, 1, 100, &[]));
+        e.mount();
+        let mut open = File::open(e.mnt("タグなし/a.png")).unwrap();
+        e.stop("");
+        assert!(open.read_to_end(&mut Vec::new()).is_err());
+        drop(open);
+        e.mount();
+        assert_eq!(names(&e.mnt("タグなし")), ["a.png"]);
+        e.stop("");
+    }
+
+    #[test]
+    fn 使えないマウント先は拒否する() {
+        let mut e = Env::new();
+        e.write("a.png", &png(8, 8, 1, 100, &[]));
+        let folder = e.dir.path().join("data");
+        assert!(e.fails(&e.src(""), &folder).contains("ドライブ文字にしてください"));
+        assert!(e.fails(&e.src(""), "C:".as_ref()).contains("既に使われています"));
+        assert!(e.fails(&e.src("なし"), &e.mnt("")).contains("開けません"));
+        e.mount();
+        assert!(e.fails(&e.src(""), &e.mnt("")).contains("既に使われています"));
+        // 二重起動
+        let other = Env::new();
+        assert!(
+            e.fails(&e.src(""), &other.mnt(""))
+                .contains("この元フォルダは、既に使われています")
+        );
+        e.stop("");
+    }
+
+    #[test]
+    fn 容量は元フォルダのドライブの値を答える() {
+        use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
+        use windows::core::HSTRING;
+        let mut e = Env::new();
+        e.write("a.png", &png(8, 8, 1, 100, &[]));
+        e.mount();
+        let total = |p: PathBuf| {
+            let mut total = 0;
+            // SAFETY: 渡す文字列と書き込み先は、呼び出しが終わるまで有効
+            unsafe { GetDiskFreeSpaceExW(&HSTRING::from(p.as_path()), None, Some(&mut total), None) }.unwrap();
+            total
+        };
+        assert_eq!(total(e.mnt("")), total(e.src("")));
+        // 固定ドライブ（DRIVE_FIXED）
+        // SAFETY: 渡す文字列は、呼び出しが終わるまで有効
+        assert_eq!(unsafe { GetDriveTypeW(&HSTRING::from(e.mnt("").as_path())) }, 3);
+        e.stop("");
+    }
 }

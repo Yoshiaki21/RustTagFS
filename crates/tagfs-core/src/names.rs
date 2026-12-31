@@ -3,7 +3,30 @@
 /// ファイル名の上限（Linux）
 const MAX_BYTES: usize = 255;
 
+use std::borrow::Cow;
+
 use crate::is_target;
+
+/// 表示名を比べるための値。Windows では、大文字小文字だけが違う名前を同じものとみなす。
+pub(crate) fn fold(name: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        Cow::Owned(upper(name))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// Windows と同じように、1文字が1文字に対応する場合だけ大文字にする（`ß` は `SS` にしない）。
+fn upper(name: &str) -> String {
+    let one = |c: char| {
+        let mut up = c.to_uppercase();
+        match (up.next(), up.next()) {
+            (Some(u), None) => u,
+            _ => c,
+        }
+    };
+    name.chars().map(one).collect()
+}
 
 /// `wanted` が使われていれば ` (2)`、` (3)` … を付けて、空いている名前を返す。
 pub(crate) fn unique(wanted: &str, used: impl Fn(&str) -> bool) -> String {
@@ -64,6 +87,12 @@ mod tests {
         let used = ["a.jpg", "a (2).jpg"];
         assert_eq!(unique("a.jpg", |n| used.contains(&n)), "a (3).jpg");
         assert_eq!(unique("b.jpg", |n| used.contains(&n)), "b.jpg");
+    }
+
+    #[test]
+    fn 名前を比べる() {
+        assert_eq!(upper("aé海ß.Png"), "AÉ海ß.PNG");
+        assert_eq!(fold("a.png") == fold("A.PNG"), cfg!(windows));
     }
 
     #[test]

@@ -11,6 +11,8 @@ pub struct Env {
     pub dir: tempfile::TempDir,
     /// 元フォルダとマウント先を置く場所
     pub root: PathBuf,
+    /// マウント先。Windows ではドライブ
+    pub at: PathBuf,
     pub child: Option<Child>,
 }
 
@@ -29,11 +31,15 @@ impl Env {
     fn under(place: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(place);
-        for d in ["src", "mnt"] {
-            fs::create_dir_all(root.join(d)).unwrap();
-        }
+        fs::create_dir_all(root.join("src")).unwrap();
         fs::create_dir(dir.path().join("data")).unwrap();
-        Self { dir, root, child: None }
+        let at = mount_point(&root);
+        Self {
+            dir,
+            root,
+            at,
+            child: None,
+        }
     }
 
     pub fn src(&self, name: &str) -> PathBuf {
@@ -41,7 +47,7 @@ impl Env {
     }
 
     pub fn mnt(&self, name: &str) -> PathBuf {
-        self.root.join("mnt").join(name)
+        self.at.join(name)
     }
 
     pub fn write(&self, name: &str, data: &[u8]) {
@@ -53,6 +59,8 @@ impl Env {
         let mut c = Command::new(env!("CARGO_BIN_EXE_rusttagfs"));
         c.arg("mount").arg(source).arg(mount);
         isolate(&mut c, &self.dir.path().join("data"));
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut c, NEW_GROUP);
         c
     }
 
@@ -73,20 +81,12 @@ impl Env {
     /// 合図を送り、正常に終わることを確かめる。
     pub fn stop(&mut self, signal: &str) {
         let mut child = self.child.take().unwrap();
-        assert!(
-            Command::new("kill")
-                .args([signal, &child.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
+        send(signal, child.id());
         let status = child.wait().unwrap();
         assert!(status.success(), "{status}");
-        assert_eq!(
-            fs::read_dir(self.mnt("")).unwrap().count(),
-            0,
-            "アンマウントされていない"
-        );
+        let left = fs::read_dir(self.mnt("")).map_or(0, |d| d.count());
+        assert_eq!(left, 0, "アンマウントされていない");
+        assert_eq!(self.mnt("").exists(), cfg!(not(windows)));
     }
 
     /// 異常終了させる。書きかけのものは残る。
@@ -94,11 +94,7 @@ impl Env {
         let mut child = self.child.take().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
-        // 自動でアンマウントされるのを待たずに外す。既に外れていれば失敗するが、問題ない
-        let _ = Command::new("fusermount3")
-            .args(["-u", "-q", "-z"])
-            .arg(self.mnt(""))
-            .status();
+        detach(&self.mnt(""));
     }
 
     pub fn fails(&self, source: &Path, mount: &Path) -> String {
@@ -114,11 +110,59 @@ impl Drop for Env {
             // テストが途中で失敗した場合の後始末。異常終了でもマウントは自動で外れる
             let _ = child.kill();
             let _ = child.wait();
-            let _ = Command::new("fusermount3")
-                .args(["-u", "-q", "-z"])
-                .arg(self.mnt(""))
-                .status();
+            detach(&self.mnt(""));
         }
+    }
+}
+
+#[cfg(not(windows))]
+fn mount_point(root: &Path) -> PathBuf {
+    let at = root.join("mnt");
+    fs::create_dir(&at).unwrap();
+    at
+}
+
+/// 空いているドライブ。同時に動くほかのテストとは、別のものを選ぶ。
+#[cfg(windows)]
+fn mount_point(_: &Path) -> PathBuf {
+    use windows::Win32::Storage::FileSystem::GetLogicalDrives;
+    static NEXT: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+    let mut next = NEXT.lock().unwrap();
+    // 別のプロセスで動くテストとも重なりにくいように、始める位置をずらす
+    let mut n = next.unwrap_or(std::process::id() / 4);
+    // D から Z まで。同じ文字は、ほかを一巡するまで使わない
+    let letter = |n: u32| 3 + n % 23;
+    // SAFETY: 引数のない、値を返すだけの呼び出し
+    let used = unsafe { GetLogicalDrives() };
+    while used & 1 << letter(n) != 0 {
+        n += 1;
+    }
+    *next = Some(n + 1);
+    format!("{}:\\", (b'A' + letter(n) as u8) as char).into()
+}
+
+#[cfg(windows)]
+const NEW_GROUP: u32 = windows::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP.0;
+
+#[cfg(not(windows))]
+fn send(signal: &str, id: u32) {
+    let status = Command::new("kill").args([signal, &id.to_string()]).status();
+    assert!(status.unwrap().success());
+}
+
+/// Ctrl+C は1つのプロセスだけには送れないので、同じ扱いの Ctrl+Break を送る。
+#[cfg(windows)]
+fn send(_: &str, id: u32) {
+    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+    // SAFETY: 値だけを渡す。相手は、自分が別のグループとして起動したプロセス
+    unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, id) }.unwrap();
+}
+
+/// 自動でアンマウントされるのを待たずに外す。既に外れていれば失敗するが、問題ない。
+/// Windows では、プロセスが終わると外れる。
+fn detach(at: &Path) {
+    if cfg!(not(windows)) {
+        let _ = Command::new("fusermount3").args(["-u", "-q", "-z"]).arg(at).status();
     }
 }
 

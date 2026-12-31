@@ -1476,6 +1476,7 @@ dependencies = [
  "tagfs-fuse",
  "tagfs-meta",
  "tagfs-similar",
+ "tagfs-winfsp",
  "tempfile",
  "tokio",
  "toml",
@@ -1484,6 +1485,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows",
+ "winfsp",
 ]
 
 [[package]]
@@ -1783,6 +1785,8 @@ dependencies = [
 name = "tagfs-winfsp"
 version = "0.1.0"
 dependencies = [
+ "tagfs-core",
+ "tracing",
  "windows",
  "winfsp",
 ]

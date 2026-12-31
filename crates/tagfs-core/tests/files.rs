@@ -37,6 +37,35 @@ fn trashed(root: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn 大文字小文字だけが違う名前() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src");
+    for (i, d) in ["1", "2", "3"].iter().enumerate() {
+        fs::create_dir_all(root.join(d)).unwrap();
+        let name = ["a.png", "A.png", "É.PNG"][i];
+        fs::write(root.join(d).join(name), png(8, 8, i as u64 + 1, 100, &[])).unwrap();
+    }
+    let db = dir.path().join("tagfs.db");
+    let names = |l: &Library| {
+        let mut v: Vec<_> = l.index().images().map(|(_, i)| i.name.to_string()).collect();
+        v.sort();
+        v
+    };
+    let (l, _) = Library::open(&root, &db, Path::new("exiftool")).unwrap();
+    // 番号を付けるのは Windows だけ。CachyOS では別の名前として扱う
+    let first = names(&l);
+    let number = first.iter().filter(|n| n.contains(" (2)")).count();
+    assert_eq!((first.len(), number), (3, usize::from(cfg!(windows))), "{first:?}");
+    let found = l.lookup(Node::Folder(FolderId::Untagged), "é.png");
+    assert_eq!(found.is_some(), cfg!(windows));
+    drop(l);
+    // 次の起動で増えた画像も、DBにある名前と比べる
+    fs::write(root.join("é.png"), png(8, 8, 9, 100, &[])).unwrap();
+    let (l, _) = Library::open(&root, &db, Path::new("exiftool")).unwrap();
+    assert_eq!(names(&l).contains(&"é (2).png".to_owned()), cfg!(windows));
+}
+
+#[test]
 fn 移行して検証に通る() {
     let dir = tempfile::tempdir().unwrap();
     let (from, to) = (dir.path().join("今"), dir.path().join("新"));

@@ -10,8 +10,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
-# 今は調査用の examples だけが使う。実装を始めるときに dependencies へ移す
-[target.'cfg(windows)'.dev-dependencies]
+[target.'cfg(windows)'.dependencies]
+tagfs-core.workspace = true
+tracing.workspace = true
 winfsp.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",

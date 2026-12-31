@@ -33,6 +33,7 @@ signal-hook.workspace = true
 tagfs-fuse.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tagfs-winfsp.workspace = true
 windows = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
@@ -40,6 +41,9 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+winfsp = { workspace = true, features = ["build"] }
 
 [dev-dependencies]
 serde_json.workspace = true

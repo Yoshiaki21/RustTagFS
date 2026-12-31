@@ -29,6 +29,13 @@ pub fn free_space(dir: &Path) -> io::Result<u64> {
     Ok(free)
 }
 
+/// 使われているドライブ文字。`A:` が最下位のビット。
+#[cfg(windows)]
+pub fn drives() -> u32 {
+    // SAFETY: 引数のない、値を返すだけの呼び出し
+    unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() }
+}
+
 /// 既定のブラウザで開く。
 #[cfg(not(windows))]
 pub fn open_browser(url: &str) -> io::Result<()> {

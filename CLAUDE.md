@@ -41,7 +41,7 @@
 ### 2. 技術スタック
 
 - 言語: Rust（edition 2024、1.96以上。`xmp_toolkit` 2系の要件）
-- 仮想FS: `fuser` 0.23（Linux）、`winfsp` 0.13（フェーズ9まで依存に入れない）
+- 仮想FS: `fuser` 0.23（Linux）、`winfsp` 0.13（Windows。ビルドにも実行にも WinFsp 2.2 以降が要る。`migrate` と `similar` の実行には要らない）
 - DB: `rusqlite`（bundled、WAL）
 - 主要ライブラリ: `xmp_toolkit`、`blake3`、`image`、`jxl-oxide`、`axum`、`rayon`、`notify`、`tracing`、`clap`、`serde` + `toml`（使うフェーズで追加する）
 - 外部コマンド: ExifTool（`-stay_open` 常駐。直接書けない構造のときの予備）
@@ -75,14 +75,15 @@
 | 仮想フォルダの見え方（一覧・検索・属性） | `crates/tagfs-core/src/view.rs` |
 | FUSE の呼び出しの受け口（引数とエラーの変換だけ）、カーネルへの通知 / マウントの設定 | `crates/tagfs-fuse/src/{fs,lib}.rs` |
 | 開いたままの Dolphin の表示を更新させる | `crates/tagfs-fuse/src/refresh.rs` |
-| inode 番号の決め方 | `crates/tagfs-fuse/src/ino.rs` |
+| inode などの番号の決め方 | `crates/tagfs-core/src/view.rs`（`Node::number`） |
+| WinFsp の呼び出しの受け口 / マウントの設定 | `crates/tagfs-winfsp/src/{fs,lib}.rs` |
 | 呼び出しを記録する調査用FUSE | `crates/tagfs-fuse/examples/probe.rs` |
-| `mount` コマンド / 元フォルダを開く・二重起動の防止 / DB・設定・ログの置き場所とパスの見せ方 | `crates/rusttagfs/src/{mount,open,paths}.rs` |
+| `mount` コマンド（Linux / Windows） / 元フォルダを開く・二重起動の防止 / DB・設定・ログの置き場所とパスの見せ方 | `crates/rusttagfs/src/{mount,mount_windows,open,paths}.rs` |
 | OSごとに違う機能（空き容量・ブラウザ・終了の合図） | `crates/rusttagfs/src/system.rs` |
 | 設定の項目 / 見本 / 書くログの選び方 | `crates/rusttagfs/src/config.rs`、`docs/config.toml`、`crates/rusttagfs/src/log.rs` |
 | systemd ユーザーサービスの例 / 使い方と実測値 | `docs/rusttagfs.service`、`README.md` |
 | 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 監視と設定 / 移行 / 似た画像 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,watch,migrate,similar,common/mod}.rs` |
-| 一覧 / タグ操作と取り込み / 移行の速度の計測 | `tools/bench/{list.sh,ops.py,migrate.sh}` |
+| 一覧（Linux / Windows） / タグ操作と取り込み / 移行の速度の計測 | `tools/bench/{list.sh,list.ps1,ops.py,migrate.sh}` |
 | Dolphin での手動確認の手順 | `docs/手動確認.md` |
 | 隔離したKDE環境で Dolphin を自動操作する | `tools/investigate/` |
 | CI | `.github/workflows/ci.yml` |
@@ -90,6 +91,7 @@
 | Windows 版の指示書（Windows ではほかの文書より優先） | `docs/指示書-windows.md` |
 | エクスプローラー・IrfanView が出す呼び出し、共通部分が Windows でつまずく点 | `docs/windows調査.md` |
 | 呼び出しを記録する調査用の仮想ドライブ / それを操作する台本 | `crates/tagfs-winfsp/examples/probe.rs`、`tools/investigate/windows/` |
+| 実物をマウントして、エクスプローラーのサムネイルと IrfanView の表示を確かめる | `tools/investigate/windows/mounted.ps1` |
 | 現行版の仕様を確認する（読むだけ） | `/home/lucifar/GitHub/TagFS/` |
 
 ### 4. 設計方針・規約
@@ -123,6 +125,7 @@
 
 見え方と操作
 - `タグあり/<タグ>/` と `タグなし/` を平らに見せる。同名は `name (2).jpg` とし、番号は全体で一意にしてDBに保存
+- Windows では、表示名も大文字小文字を区別しない（比較は `names::fold` を通す。DBには `fold(name)` の索引がある）
 - タグ名は NFC・UTF-16で64文字まで・大文字小文字を区別しない。規則外のタグは見せず、消しもしない
 - 移動は「付けて外す」を1回の書き込みで行う。`タグなし` への移動は元のタグだけ、コピーは全タグを外す
 
@@ -133,6 +136,7 @@
 速度
 - `getattr` / `lookup` / `readdir` はメモリの索引だけで答える。ロック中にファイルやDBを触らない
 - inode は「フォルダ × 画像」ごとに別番号（同じだと rename をカーネルが無視する）
+- Windows では開くだけならファイルに触らず、最初に読むときに開く（エクスプローラーが何百回も開くため）。書き込み待ちの画像だけは、大きさを合わせるため先に開く
 - 変更がなければ、2回目以降の起動で画像の中身を読まない
 
 タグの保存
@@ -190,6 +194,8 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 - Windows の内部のパスは、正規化した `\\?\` 付きのまま使う（260文字を超えるパスのため）。画面とログに出すときだけ `paths::plain` で外す
 - `.ps1` は BOM 付き UTF-8 で保存する（Windows PowerShell 5.1 が日本語を読み違えるため）。変数名は大文字小文字を区別しない
 - ExifTool は、終わるように頼んでから止める。13.59 以前は入力を閉じても終わらず、別のプログラム経由（Chocolatey など）だと、止めても本物が残る
+- Windows の仮想ドライブでは、開いたもののドライブ文字付きのパス（`canonicalize` など）は求められない（エラー1005。管理者の権限でマウントしないと Windows に登録されないため）
+- Windows PowerShell 5.1 で出力を1行ずつ読むときは、UTF-8 を指定する。既定では行末の「）」が改行を巻き込み、読み取りが終わらない
 - 現行版の不具合（指示書13章）を引き継がない
 
 ### 7. 変更履歴（任意）

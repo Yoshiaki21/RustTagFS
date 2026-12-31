@@ -55,3 +55,25 @@ pub fn lock(path: &Path) -> Result<File, String> {
         Err(TryLockError::Error(e)) => Err(failed(e)),
     }
 }
+
+/// マウントできたことを知らせる。
+pub fn announce(source: &Path, mount_point: &Path, report: &StartReport) {
+    if report.leftovers > 0 {
+        say(
+            io::stderr(),
+            &format!(
+                "前回の書き込みの途中で残ったファイル {} 個を {} へ移しました",
+                report.leftovers,
+                source.join(".rusttagfs/failed").display()
+            ),
+        );
+    }
+    say(
+        io::stdout(),
+        &format!(
+            "マウントしました: {}（画像 {} 枚）",
+            mount_point.display(),
+            report.images
+        ),
+    );
+}

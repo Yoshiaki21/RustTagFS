@@ -1,9 +1,12 @@
 //! メモリ上の索引。一覧や検索は、ファイルにもDBにも触らずにここだけで答える。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
+
+use crate::names::fold;
 
 pub type ImageId = i64;
 pub type TagId = i64;
@@ -87,7 +90,7 @@ pub struct Index {
     tags: HashMap<TagId, Tag>,
     /// 比較用の値 → タグ
     keys: HashMap<String, TagId>,
-    /// 表示名 → 画像
+    /// 表示名（`fold` した値） → 画像
     names: HashMap<Arc<str>, ImageId>,
     untagged: Folder,
 }
@@ -113,7 +116,7 @@ impl Index {
         folders
             .chain([&mut index.untagged])
             .for_each(|f| f.entries.sort_unstable());
-        index.names = images.iter().map(|(id, i)| (i.name.clone(), *id)).collect();
+        index.names = images.iter().map(|(id, i)| (key(&i.name), *id)).collect();
         index.images = images;
         index
     }
@@ -122,9 +125,9 @@ impl Index {
         self.images.get(&id)
     }
 
-    /// 表示名から画像を探す。表示名は全体で一意。
+    /// 表示名から画像を探す。表示名は全体で一意。Windows では大文字小文字を区別しない。
     pub fn image_named(&self, name: &str) -> Option<ImageId> {
-        self.names.get(name).copied()
+        self.names.get(&*fold(name)).copied()
     }
 
     /// 画像の一覧（順不同）。
@@ -203,7 +206,7 @@ impl Index {
         if image.is_untagged() {
             self.untagged.insert(image.name.clone(), id);
         }
-        self.names.insert(image.name.clone(), id);
+        self.names.insert(key(&image.name), id);
         self.images.insert(id, image);
     }
 
@@ -215,8 +218,15 @@ impl Index {
             }
         }
         self.untagged.remove(&image.name);
-        self.names.remove(&image.name);
+        self.names.remove(&*fold(&image.name));
         Some(image)
+    }
+}
+
+fn key(name: &Arc<str>) -> Arc<str> {
+    match fold(name) {
+        Cow::Borrowed(_) => name.clone(),
+        Cow::Owned(s) => s.into(),
     }
 }
 
@@ -283,7 +293,10 @@ mod tests {
         let tagged = index.lookup(Node::Root, crate::TAGGED).unwrap();
         let sea = index.lookup(tagged, "海").unwrap();
         let sky = index.lookup(tagged, "Sky").unwrap();
-        assert_eq!(index.lookup(tagged, "sky"), None);
+        // 大文字小文字の違いを受け付けるのは Windows だけ
+        assert_eq!(index.lookup(tagged, "sky"), cfg!(windows).then_some(sky));
+        let upper = index.lookup(sea, "A.PNG");
+        assert_eq!(upper, cfg!(windows).then(|| index.lookup(sea, "a.png").unwrap()));
         assert_eq!(index.lookup(Node::Root, "海"), None);
         // 同じ画像でも、フォルダごとに別のもの
         let (a, b) = (index.lookup(sea, "a.png").unwrap(), index.lookup(sky, "a.png").unwrap());
