@@ -25,8 +25,13 @@ jobs:
           sudo mkdir /mnt/ntfs
           sudo mount -t ntfs3 -o "loop,uid=$(id -u),gid=$(id -g)" "$RUNNER_TEMP/ntfs.img" /mnt/ntfs
           findmnt /mnt/ntfs
+      # 除くもの: 8TBの空のファイルを作るテスト（NTFS の上限を超える）と、chmod で読み書きを禁じるテスト
       - name: NTFS でのテスト
-        run: TMPDIR=/mnt/ntfs cargo test -p tagfs-core -p rusttagfs --all-features --locked
+        run: >
+          TMPDIR=/mnt/ntfs cargo test -p tagfs-core -p rusttagfs --all-features --locked --no-fail-fast --
+          --skip 対応表を確かめる前と空き容量が足りないときは始めない
+          --skip 書けない画像は次の起動で書く
+          --skip 読めないフォルダの画像の記録は消さない
   # WinFsp はビルドにも要る（ヘッダーと取り込みライブラリを読むため）
   windows:
     runs-on: windows-latest
