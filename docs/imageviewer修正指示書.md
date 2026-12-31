@@ -1,4 +1,11 @@
-# imageviewer 修正指示書: RustTagFS のドライブで Delete すると失敗し、落ちる
+# imageviewer 修正指示書
+
+| 作業 | 章 |
+|---|---|
+| A. RustTagFS のドライブで Delete すると失敗し、落ちるのを直す | 1〜6章 |
+| B. I キーの詳細パネルに、RustTagFS のタグを表示する | 7章 |
+
+A と B は互いに関係しないので、別々のコミットにする。A を先に行う。
 
 対象は `C:\GitHub_data\imageviwer`（この文書のファイル名と行番号は、`f48fa39` のもの）。
 2026-12-31 に Windows 11 で調べた。imageviewer のコードはまだ変えていない。
@@ -100,3 +107,76 @@ C:\GitHub_data\RustTagFS\target\release\rusttagfs.exe mount <試し用のフォ�
 
 - RustTagFS 側の変更。ドライブを Windows に登録すれば `canonicalize` も通るはずだが、マウントのたびに管理者の権限が要る
 - 削除の前の確認画面の追加（仕様で「出さない」と決まっているため）
+
+---
+
+## 7. 追加: I キーの詳細パネルにタグを表示する
+
+### 7.1 表示
+
+- 「形式」の次、プロンプトの前に「タグ」の項目を足す
+- 複数のタグは、画像に書かれている順に ` / ` でつなぐ（例: `風景 / 海`）。`/` は RustTagFS のタグ名に使えないので、区切りと間違えない
+- タグがなければ、項目ごと出さない（プロンプトと同じ）
+- PNG・JPEG・JPEG XL のすべてで表示する。プロンプトは今までどおり JPEG XL だけ
+
+### 7.2 タグの読み方
+
+タグは、画像の XMP の `dc:subject` にある。RustTagFS が実際に書いた JPEG XL では、次の形だった。
+
+```xml
+<dc:subject>
+  <rdf:Bag>
+    <rdf:li>風景</rdf:li>
+    <rdf:li>海</rdf:li>
+  </rdf:Bag>
+</dc:subject>
+<rusttagfs:Managed>1</rusttagfs:Managed>
+```
+
+| 接頭辞 | 名前空間 |
+|---|---|
+| `dc` | `http://purl.org/dc/elements/1.1/` |
+| `rdf` | `http://www.w3.org/1999/02/22-rdf-syntax-ns#` |
+| `rusttagfs` | `https://github.com/Yoshiaki21/RustTagFS/ns/1.0/` |
+
+- `rdf:Description` の直下にある `dc:subject` の `rdf:li` を、すべて読む。接頭辞ではなく名前空間で探す。前後の空白を除き、空のものは飛ばす
+- **`rusttagfs:Managed` の有無は見ない。** RustTagFS は、印のない画像の `dc:subject` もタグとして扱うので、フォルダでの見え方とそろえるため
+- XMP の末尾に NUL が付いていることがある。`roxmltree` に渡す前に除く
+
+XMP の置き場所は形式ごとに違う。
+
+| 形式 | 場所 |
+|---|---|
+| JPEG XL | `xml ` ボックス（今の `extract_xmp()` のまま） |
+| PNG | キーワードが `XML:com.adobe.xmp` の `iTXt` チャンク。キーワードと NUL の後に、圧縮の有無・圧縮方式（各1バイト）、言語と NUL、訳したキーワードと NUL が続き、残りが XMP。RustTagFS は圧縮せずに書くので、圧縮されたものは読まなくてよい |
+| JPEG | `APP1`（`FF E1`）のうち、`http://ns.adobe.com/xap/1.0/` と NUL で始まる区画の残り。`SOS`（`FF DA`）まで来たら終わり |
+
+- どの形式でも、見出しだけを読んで画素は飛ばす。PNG では `IDAT` の後ろにあることもあるので、`IEND` まで見る
+- 大きさの上限（`MAX_XMP_BYTES`）と、途中で切れたデータの扱いは、今の JPEG XL と同じにする
+- 複数あれば最初のものを使う。JPEG の拡張 XMP（64KB を超えるもの）は読まない
+
+### 7.3 変えるところ
+
+- `src/media/metadata.rs`: `ImageDetails` に `tags: Vec<String>` を足し、`is_empty()` でも見る。PNG と JPEG の XMP を取り出す関数を足す。タグとプロンプトは独立に読み、片方がなくても、もう片方を出す
+- `src/media/mod.rs`: `read_details()` は、今は PNG と JPEG で必ず `None` を返す。どちらも読むようにする
+- `src/viewer.rs`: `render_info_panel()` に項目を足す
+- **F5 で読み直す。** `refresh_info()` は画像のパスが同じなら読み直さないので、表示中にタグを変えても古いまま残る。`on_refresh_listing()` で `info.path` を消す
+- `imageviewer_instructions.md` の「ファイルの詳細」、README、CLAUDE.md を合わせて直す
+
+新しい依存は要らない（XML は、今ある `roxmltree` で読む）。
+
+### 7.4 知っておくこと
+
+- RustTagFS はタグを裏で書く。仮想ドライブの画像を開くときは先に書き終えるので、常に最新が読める。**元フォルダの画像を直接開くと、付けた直後は少し古いことがある**
+- 読むだけにする。imageviewer からタグを書き換えない
+- 読み取りに失敗しても画像は表示し、ログに残す（今と同じ）
+
+### 7.5 完了条件
+
+- [ ] PNG・JPEG・JPEG XL のそれぞれで、付けたタグが順番どおりに出る（日本語と絵文字を含む）
+- [ ] タグだけの画像、プロンプトだけの画像、両方ある画像、どちらもない画像で、あるものだけが出る
+- [ ] `タグなし` の画像では「タグ」の項目が出ない
+- [ ] XMP が壊れた画像、途中で切れた画像でも、画像は表示され、落ちない
+- [ ] 表示中にタグを変えて F5 を押すと、新しいタグになる
+- [ ] 単体テストを、形式ごとの取り出しとタグの読み取りに足す。`cargo test` と `cargo clippy --all-targets` に合格する
+- [ ] Windows の仮想ドライブと、普通のフォルダの両方で確かめる
