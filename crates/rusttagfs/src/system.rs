@@ -107,15 +107,21 @@ impl Stop {
     }
 }
 
+/// 終了の合図を送る。
+#[cfg(windows)]
+pub fn request_stop() {
+    if let Some(s) = STOPS.get() {
+        let _ = s.send(());
+    }
+}
+
 /// Windows が、合図のたびに別のスレッドで呼ぶ。
 #[cfg(windows)]
 unsafe extern "system" fn handler(kind: u32) -> windows::core::BOOL {
     use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
-    if let Some(s) = STOPS.get() {
-        let _ = s.send(());
-    }
+    request_stop();
     if kind != CTRL_C_EVENT && kind != CTRL_BREAK_EVENT {
-        // 画面を閉じる・ログオフ・シャットダウンでは、戻るとすぐに終了させられる。
+        // 画面を閉じるときは、戻るとすぐに終了させられる（ログオフなどは session.rs で受け取る）。
         // 後始末が済めばプロセスごと終わる。間に合わなければ Windows が止める
         loop {
             std::thread::park();

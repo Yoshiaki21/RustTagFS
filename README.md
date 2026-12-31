@@ -10,7 +10,9 @@
                                  タグなし/c.jxl
 ```
 
-対応する画像は PNG・JPEG・JXL。動くのは Linux（CachyOS、KDE Plasma の Dolphin で確認）。CachyOS 版は必要な機能の実装を終え、実用確認の段階にある。Windows 11 版は作成中。
+対応する画像は PNG・JPEG・JXL。動くのは Linux（CachyOS、KDE Plasma の Dolphin で確認）と Windows 11（エクスプローラーと IrfanView で確認）。どちらも必要な機能の実装を終え、実用確認の段階にある。
+
+説明は Linux のコマンドで書いてある。Windows で違うところは [Windows 11 で使う](#windows-11-で使う) にまとめた。
 
 ## 導入
 
@@ -89,6 +91,65 @@ systemctl --user daemon-reload
 systemctl --user enable --now rusttagfs     # 始める
 systemctl --user stop rusttagfs             # 止める
 ```
+
+## Windows 11 で使う
+
+操作と結果は、上の「普通のフォルダと同じように使う」の表と同じ。違うのは次の点。
+
+### 導入
+
+次のものを入れてから、PowerShell で `cargo install` を実行する。
+
+- [WinFsp](https://winfsp.dev/) 2.2 以降（インストール時に Developer の項目も選ぶ）。移行と似た画像の整理だけなら、実行には要らない
+- Rust 1.96 以上、Visual Studio Build Tools（「C++によるデスクトップ開発」）、LLVM
+- [ExifTool](https://exiftool.org/)
+
+```powershell
+git clone https://github.com/Yoshiaki21/RustTagFS.git
+cd RustTagFS
+cargo install --path crates/rusttagfs --locked
+```
+
+### マウントと終了
+
+```powershell
+rusttagfs mount D:\画像 T:                # この画面で動かす。止めるときは Ctrl+C
+rusttagfs mount --background D:\画像 T:   # 画面を出さずに動かす
+rusttagfs unmount T:                      # どちらも、これで止められる
+```
+
+- マウント先は、使っていないドライブ文字にする。元フォルダは、内蔵ドライブの NTFS に置く
+- `unmount` は、残っているタグを書き、アンマウントが終わるまで待つ。書き込み中のファイルも待つ。待たずに終わらせるには、もう一度実行する
+- `--background` で始められなかったときは、画面とログのほかに、Windows の通知でも知らせる
+
+### ログオン時に自動でマウントする
+
+例の [docs/rusttagfs-task.xml](docs/rusttagfs-task.xml) を写し、元フォルダとドライブ文字を書き換えて、UTF-8 で保存する。
+その写し（ここでは `task.xml`）を、タスクスケジューラに登録する。
+
+```powershell
+$xml = (Get-Content task.xml -Raw -Encoding UTF8).Replace('@USER@', "$env:USERDOMAIN\$env:USERNAME").Replace('@PROGRAM@', (Get-Command rusttagfs).Source)
+Register-ScheduledTask -TaskName RustTagFS -Xml $xml
+Start-ScheduledTask -TaskName RustTagFS                        # すぐに始める
+Unregister-ScheduledTask -TaskName RustTagFS -Confirm:$false   # 自動起動をやめる
+```
+
+マウントできるとタスクは「準備完了」に戻るが、RustTagFS は動き続ける。止めるときは、タスクではなく `rusttagfs unmount T:` を使う。
+
+### エクスプローラーでの注意
+
+- Delete キーを押すと、毎回「完全に削除しますか?」と出る。承諾しても、タグフォルダの画像はタグが外れるだけで、`タグなし` の画像は `.trash\` に残る
+- 取り込めなかった画像は、Windows の通知で知らせる。外から**移動**したときも、データは元フォルダの `.rusttagfs\failed\` に残る
+- 仮のファイルに書いてから入れ替えるソフトでは、上書き保存に失敗することがある。元の画像は変わらない。IrfanView は使える
+- IrfanView の「名前を付けて保存」で別の画像を作ると、PNG と JXL ではプロンプトが残らない（IrfanView が書かないため）。上書き保存では残る
+
+### 困ったとき
+
+| 表示や症状 | すること |
+|---|---|
+| WinFsp が見つかりません | WinFsp 2.2 以降を入れる |
+| T: は RustTagFS でマウントされていません | 止まっている。ログに理由が残っていないか見る |
+| 画面なしで始めたのに、ドライブが出ない | 通知か、`%LOCALAPPDATA%\rusttagfs\logs\` のログを見る |
 
 ## ジャンル別フォルダからの移行
 
@@ -173,11 +234,11 @@ rusttagfs similar --scan-only ~/画像   # 組の数だけを表示する。画�
 
 ## 設定とファイルの場所
 
-| 内容 | 場所 |
-|---|---|
-| 設定（なくてもよい。見本は [docs/config.toml](docs/config.toml)） | `~/.config/rusttagfs/config.toml` |
-| DB と、1日1回・7世代の控え（`backup/`） | `~/.local/share/rusttagfs/<元フォルダごとの番号>/` |
-| ログ（1日1つ、14日分） | `~/.local/state/rusttagfs/` |
+| 内容 | Linux | Windows |
+|---|---|---|
+| 設定（なくてもよい。見本は [docs/config.toml](docs/config.toml)） | `~/.config/rusttagfs/config.toml` | `%APPDATA%\rusttagfs\config.toml` |
+| DB と、1日1回・7世代の控え（`backup/`） | `~/.local/share/rusttagfs/<元フォルダごとの番号>/` | `%LOCALAPPDATA%\rusttagfs\<元フォルダごとの番号>\` |
+| ログ（1日1つ、14日分） | `~/.local/state/rusttagfs/` | `%LOCALAPPDATA%\rusttagfs\logs\` |
 
 `--config <パス>` と `--exiftool <パス>` でも指定できる。
 
@@ -185,7 +246,9 @@ DBを控えに戻すには、止めてから `tagfs.db` を控えで置き換え
 
 ## 速度
 
-2026-12-30 の実測値（生成した画像22,000枚、1タグ5,500枚）。計測は `tools/bench/` で行う。
+生成した画像22,000枚、1タグ5,500枚での実測値。計測は `tools/bench/` で行う。Linux と Windows は別の機械で測ったので、OS の差とは限らない。
+
+### Linux（2026-12-30）
 
 | 項目 | 目標 | 実測 |
 |---|---|---|
@@ -199,6 +262,20 @@ DBを控えに戻すには、止めてから `tagfs.db` を控えで置き換え
 | 似た画像の判定、初回（2720×1536 の JPEG 22,000枚） | なし | 12.8秒 |
 | 似た画像の判定、2回目以降（変更なし） | なし | 0.09秒 |
 | 似た画像の判定での JXL の展開（2720×1536、540枚） | なし | 6.7秒（22,000枚なら約4分半の見込み） |
+
+### Windows 11（2026-12-31）
+
+| 項目 | 目標 | 実測 |
+|---|---|---|
+| 2回目以降の起動（コマンドの開始から使えるまで） | 1秒以内 | 0.22〜0.32秒 |
+| 5,500枚のタグフォルダの一覧 | 0.2秒以内 | 0.01〜0.03秒 |
+| タグの付け替え1枚（PNG 3MB、ファイルへの書き込みまで） | 30ms以内 | 中央値 21〜24ms、最大 30〜58ms |
+| 外から100枚（各3MB）の取り込み | コピー自体の時間＋3秒以内 | 2.5〜3.0秒（コピー自体は 0.2〜0.3秒） |
+| 初回の起動 | なし | 13.4秒 |
+| 5,500枚のタグの改名の応答 | なし | 0.12秒 |
+| 約5,700枚のタグを書き終えてから止める | なし | 10〜12秒 |
+
+付け替えと取り込みは、3回測った値の幅。操作の応答だけなら、付け替えは中央値 2〜4ms で戻る。
 
 ## 開発
 

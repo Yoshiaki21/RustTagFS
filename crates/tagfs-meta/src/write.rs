@@ -268,7 +268,7 @@ pub fn patiently<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
         loop {
             match run() {
                 Err(e) if is_busy(&e) && Instant::now() < limit => {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(2));
                 }
                 r => return r,
             }

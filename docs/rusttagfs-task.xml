@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<!--
+  RustTagFS をログオン時に始める、タスクスケジューラの例。登録の手順は README.md にある。
+  元フォルダ（D:\画像）とドライブ文字（T:）を書き換えて使う。@USER@ と @PROGRAM@ は、登録のコマンドが置き換える。
+-->
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>画像のタグをフォルダとして見せる（RustTagFS）</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <UserId>@USER@</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>@USER@</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <!-- 管理者にすると、普通の権限のソフトからドライブが見えないことがある -->
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <!-- 時間が来ても止めない -->
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <!-- 書かないと、優先度が「通常以下」になる -->
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>@PROGRAM@</Command>
+      <Arguments>mount --background "D:\画像" T:</Arguments>
+    </Exec>
+  </Actions>
+</Task>

@@ -853,7 +853,8 @@ impl Library {
             return Ok((id, false));
         }
         let meta = read_metadata(&u.path)?;
-        if let Some(id) = self.duplicate(&u.path, &meta.info)?
+        let (same, hash) = self.duplicate(&u.path, &meta.info)?;
+        if let Some(id) = same
             && self.retag(id, folder, self.was_read(process, id, since))?
         {
             info!(target: "duplicate", "{name} は既にある画像と同じなので、1枚にまとめました");
@@ -900,6 +901,10 @@ impl Library {
         let saved = db.transaction().and_then(|tx| {
             let id = tx.put(None, &record)?;
             tx.queue_write(id)?;
+            // 残しておかないと、同じ寸法の画像が続くたびに、前の画像を読み直すことになる
+            if let Some(h) = &hash {
+                tx.set_hash(id, h)?;
+            }
             tx.commit()?;
             Ok(id)
         });
@@ -1044,20 +1049,24 @@ impl Library {
     }
 
     /// 画像本体が同じ、既存の画像。確かめられないものは同じとみなさない。
-    fn duplicate(&self, path: &Path, info: &ImageInfo) -> Result<Option<ImageId>> {
+    fn duplicate(&self, path: &Path, info: &ImageInfo) -> Result<(Option<ImageId>, Option<[u8; 32]>)> {
         let candidates = self.db().candidates(info)?;
         if candidates.is_empty() {
-            return Ok(None);
+            return Ok((None, None));
         }
         let hash = match body_hash(path) {
             Ok(Some(h)) => h,
-            Ok(None) => return Ok(None),
+            Ok(None) => return Ok((None, None)),
             Err(e) => {
                 warn!("{}: 重複を調べられません: {e}", path.display());
-                return Ok(None);
+                return Ok((None, None));
             }
         };
         for (id, known) in candidates {
+            // 違うと分かっている画像では、タグの書き込みが終わるのを待たない
+            if known.as_ref().is_some_and(|k| *k != hash) && self.is_unchanged(id) {
+                continue;
+            }
             let _lock = self.queue.lock(id);
             let Some(image) = self.index().image(id).cloned() else {
                 continue;
@@ -1083,10 +1092,19 @@ impl Library {
                 },
             };
             if same {
-                return Ok(Some(id));
+                return Ok((Some(id), Some(hash)));
             }
         }
-        Ok(None)
+        Ok((None, Some(hash)))
+    }
+
+    /// ファイルが、記録したときのままか。
+    fn is_unchanged(&self, id: ImageId) -> bool {
+        let Some(image) = self.index().image(id).cloned() else {
+            return false;
+        };
+        let now = fs::metadata(self.root().join(&image.path));
+        now.is_ok_and(|m| mtime_nanos(&m).is_ok_and(|t| (m.len(), t) == (image.size, image.mtime)))
     }
 
     /// 同じプロセスが、少し前にこの画像を読んだか。`since` は、書き込み先を作った時刻。

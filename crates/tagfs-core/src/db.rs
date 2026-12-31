@@ -554,6 +554,15 @@ impl Tx<'_> {
         Ok(self.0.prepare_cached(NAMED)?.exists([fold(name)])?)
     }
 
+    /// 画像本体のハッシュを記録する。
+    pub fn set_hash(&self, id: ImageId, hash: &[u8; 32]) -> Result<()> {
+        let mut q = self
+            .0
+            .prepare_cached("UPDATE images SET body_hash = ?2 WHERE id = ?1")?;
+        q.execute(params![id, hash])?;
+        Ok(())
+    }
+
     /// 前に読んだとき、本ソフトの印があったか。
     pub fn was_managed(&self, id: ImageId) -> Result<bool> {
         Ok(self

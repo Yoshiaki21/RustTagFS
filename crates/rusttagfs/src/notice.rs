@@ -36,19 +36,39 @@ impl Notice {
     }
 }
 
+/// テストの間は、利用者の画面に出さない。
+fn is_quiet() -> bool {
+    std::env::var_os("RUSTTAGFS_NO_NOTICE").is_some()
+}
+
+/// 画面なしで動いているときに、起動の失敗や異常終了を知らせる。読めるだけの間、待ってから戻る。
+pub fn stopped(why: &str) {
+    if is_quiet() {
+        return;
+    }
+    let Some(icon) = Icon::new("RustTagFS: エラーで終了しました") else {
+        return;
+    };
+    icon.show(NIM_ADD, &crate::paths::plain(why));
+    let end = Instant::now() + SHOW;
+    while Instant::now() < end {
+        pump();
+        std::thread::sleep(PUMP);
+    }
+}
+
 fn run(receive: &Receiver<String>) {
-    // テストの間は、利用者の画面に出さない
-    let quiet = std::env::var_os("RUSTTAGFS_NO_NOTICE").is_some();
+    let quiet = is_quiet();
     while let Ok(first) = receive.recv() {
         let mut names = gather(receive, vec![first]);
         if quiet {
             continue;
         }
-        let Some(icon) = Icon::new() else {
+        let Some(icon) = Icon::new("RustTagFS: 取り込めないファイルがあります") else {
             warn!("通知を出せません");
             continue;
         };
-        icon.show(NIM_ADD, &names);
+        icon.show(NIM_ADD, &message(&names));
         let mut end = Instant::now() + SHOW;
         while Instant::now() < end {
             pump();
@@ -56,7 +76,7 @@ fn run(receive: &Receiver<String>) {
                 Ok(name) => {
                     names.push(name);
                     names = gather(receive, names);
-                    icon.show(NIM_MODIFY, &names);
+                    icon.show(NIM_MODIFY, &message(&names));
                     end = Instant::now() + SHOW;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -87,7 +107,7 @@ fn message(names: &[String]) -> String {
 struct Icon(NOTIFYICONDATAW);
 
 impl Icon {
-    fn new() -> Option<Self> {
+    fn new(title: &str) -> Option<Self> {
         // SAFETY: 渡す文字列は定数。作ったウィンドウは、同じスレッドで破棄する
         unsafe {
             let window = CreateWindowExW(
@@ -115,17 +135,17 @@ impl Icon {
                 ..Default::default()
             };
             put(&mut data.szTip, "RustTagFS");
-            put(&mut data.szInfoTitle, "RustTagFS: 取り込めないファイルがあります");
+            put(&mut data.szInfoTitle, title);
             Some(Self(data))
         }
     }
 
-    fn show(&self, how: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE, names: &[String]) {
+    fn show(&self, how: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE, text: &str) {
         let mut data = self.0;
-        put(&mut data.szInfo, &message(names));
+        put(&mut data.szInfo, text);
         // SAFETY: data は正しい大きさを持つ構造体で、呼び出しの間だけ使われる
         if unsafe { Shell_NotifyIconW(how, &data) }.as_bool() {
-            info!("通知を出しました: {} 個", names.len());
+            info!("通知を出しました: {}", text.lines().next().unwrap_or_default());
         } else {
             warn!("通知を出せません");
         }

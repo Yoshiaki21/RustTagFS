@@ -1,5 +1,7 @@
 //! RustTagFS の実行ファイル。
 
+#[cfg(windows)]
+mod background;
 mod config;
 mod log;
 mod migrate;
@@ -10,6 +12,8 @@ mod notice;
 mod open;
 mod paths;
 mod progress;
+#[cfg(windows)]
+mod session;
 mod similar;
 mod system;
 
@@ -42,6 +46,22 @@ enum Command {
         #[cfg_attr(not(windows), doc = "マウント先（空のフォルダ）")]
         #[cfg_attr(windows, doc = "マウント先（使われていないドライブ文字。例: T:）")]
         mount_point: PathBuf,
+        /// 画面を出さずに動かす。マウントできたら戻る。止めるときは unmount を使う
+        #[cfg(windows)]
+        #[arg(long)]
+        background: bool,
+        /// --background で起動し直された側の印
+        #[cfg(windows)]
+        #[arg(long, hide = true)]
+        detached: bool,
+    },
+    /// マウントを止める。残りのタグを書き、アンマウントが終わるまで待つ
+    ///
+    /// 書き込み中のファイルがあれば待つ。もう一度実行すると、待たずに終わらせる。
+    #[cfg(windows)]
+    Unmount {
+        /// マウントしているドライブ文字（例: T:）
+        drive: PathBuf,
     },
     /// ジャンル別フォルダから、新しい元フォルダを作る（現在のフォルダは変更しない）
     ///
@@ -72,16 +92,43 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    match run(Args::parse()) {
-        Ok(code) => code,
+    let args = Args::parse();
+    #[cfg(windows)]
+    let detached = matches!(args.command, Command::Mount { detached: true, .. });
+    #[cfg(not(windows))]
+    let detached = false;
+    let error = match run(args) {
+        Ok(None) => return ExitCode::SUCCESS,
+        // ログには書いた後
+        Ok(Some(e)) => e,
         Err(e) => {
-            eprintln!("エラー: {e}");
-            ExitCode::FAILURE
+            if !detached {
+                eprintln!("エラー: {e}");
+            }
+            e
         }
+    };
+    #[cfg(windows)]
+    if detached {
+        // 起動した側へ伝える。マウントした後の失敗なら、もう誰も読んでいない
+        open::say(std::io::stdout(), &error);
+        notice::stopped(&error);
     }
+    let _ = error;
+    ExitCode::FAILURE
 }
 
-fn run(args: Args) -> Result<ExitCode, String> {
+/// 端末とログの両方に書いたエラーを `Ok` で、ログを始める前のエラーを `Err` で返す。
+fn run(args: Args) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    if let Command::Mount {
+        background: true,
+        detached: false,
+        ..
+    } = args.command
+    {
+        return background::start().map(|()| None);
+    }
     let mut config = config::Config::load(args.config.as_deref(), &paths::config_file()?)?;
     if let Some(p) = args.exiftool {
         config.exiftool = p;
@@ -89,7 +136,11 @@ fn run(args: Args) -> Result<ExitCode, String> {
     // 終わるまで持ち続ける。破棄すると、残りのログを書いて閉じる
     let _log = log::start(&paths::log_dir()?, config.log);
     let result = match args.command {
-        Command::Mount { source, mount_point } => mount::run(&source, &mount_point, &config),
+        Command::Mount {
+            source, mount_point, ..
+        } => mount::run(&source, &mount_point, &config),
+        #[cfg(windows)]
+        Command::Unmount { drive } => mount::stop(&drive),
         Command::Migrate {
             current,
             source,
@@ -103,11 +154,5 @@ fn run(args: Args) -> Result<ExitCode, String> {
         } => similar::run(&source, scan_only, !no_browser, &config),
     };
     // 端末とログファイルの両方に残す
-    Ok(result.map_or_else(
-        |e| {
-            tracing::error!("{e}");
-            ExitCode::FAILURE
-        },
-        |()| ExitCode::SUCCESS,
-    ))
+    Ok(result.err().inspect(|e| tracing::error!("{e}")))
 }

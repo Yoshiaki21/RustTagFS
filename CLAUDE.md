@@ -77,15 +77,16 @@
 | 開いたままの Dolphin の表示を更新させる | `crates/tagfs-fuse/src/refresh.rs` |
 | inode などの番号の決め方 | `crates/tagfs-core/src/view.rs`（`Node::number`） |
 | WinFsp の呼び出しの受け口 / マウントの設定 / 開いたままのエクスプローラーの表示を更新させる | `crates/tagfs-winfsp/src/{fs,lib,notify}.rs` |
-| 取り込みの失敗を Windows の通知で知らせる | `crates/rusttagfs/src/notice.rs` |
+| 取り込みと起動の失敗を Windows の通知で知らせる | `crates/rusttagfs/src/notice.rs` |
+| `unmount` とログオフの合図 / 画面なしの起動（Windows） | `crates/rusttagfs/src/{session,background}.rs` |
 | 呼び出しを記録する調査用FUSE | `crates/tagfs-fuse/examples/probe.rs` |
 | `mount` コマンド（Linux / Windows） / 元フォルダを開く・二重起動の防止 / DB・設定・ログの置き場所とパスの見せ方 | `crates/rusttagfs/src/{mount,mount_windows,open,paths}.rs` |
 | OSごとに違う機能（空き容量・ブラウザ・終了の合図） | `crates/rusttagfs/src/system.rs` |
 | 設定の項目 / 見本 / 書くログの選び方 | `crates/rusttagfs/src/config.rs`、`docs/config.toml`、`crates/rusttagfs/src/log.rs` |
-| systemd ユーザーサービスの例 / 使い方と実測値 | `docs/rusttagfs.service`、`README.md` |
-| 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 監視と設定 / 移行 / 似た画像 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,watch,migrate,similar,common/mod}.rs` |
-| 一覧（Linux / Windows） / タグ操作と取り込み / 移行の速度の計測 | `tools/bench/{list.sh,list.ps1,ops.py,migrate.sh}` |
-| Dolphin での手動確認の手順 | `docs/手動確認.md` |
+| systemd ユーザーサービスの例 / タスクスケジューラの例 / 使い方と実測値 | `docs/rusttagfs.service`、`docs/rusttagfs-task.xml`、`README.md` |
+| 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 監視と設定 / 移行 / 似た画像 / 終了と画面なしの起動 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,watch,migrate,similar,session,common/mod}.rs` |
+| 一覧 / タグ操作と取り込み（それぞれ Linux / Windows） / 移行の速度の計測 | `tools/bench/{list.sh,list.ps1,ops.py,ops.ps1,migrate.sh}` |
+| Dolphin / Windows での手動確認の手順 | `docs/手動確認.md`、`docs/手動確認-windows.md` |
 | 隔離したKDE環境で Dolphin を自動操作する | `tools/investigate/` |
 | CI | `.github/workflows/ci.yml` |
 | Windows 版（フェーズ9）の準備と、最初の指示文 | `docs/windows版の始め方.md` |
@@ -206,6 +207,8 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 - ExifTool は、終わるように頼んでから止める。13.59 以前は入力を閉じても終わらず、別のプログラム経由（Chocolatey など）だと、止めても本物が残る
 - Windows の仮想ドライブでは、開いたもののドライブ文字付きのパス（`canonicalize` など）は求められない（エラー1005。管理者の権限でマウントしないと Windows に登録されないため）
 - Windows PowerShell 5.1 で出力を1行ずつ読むときは、UTF-8 を指定する。既定では行末の「）」が改行を巻き込み、読み取りが終わらない
+- Windows のログオフとシャットダウンは、隠しウィンドウで受け取る（user32 を読み込んだプロセスには、コンソールの合図が届かないため）
+- 画面なしの起動では、見えないコンソールを持たせる（まったくないと、ExifTool を起動するたびに画面が出る）
 - 現行版の不具合（指示書13章）を引き継がない
 
 ### 7. 変更履歴（任意）

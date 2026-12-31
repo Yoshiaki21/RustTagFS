@@ -11,13 +11,16 @@ use tracing::error;
 use crate::config::Config;
 use crate::notice::Notice;
 use crate::open::{announce, open_library, say};
-use crate::system::{Stop, drives};
+use crate::session::{self, Running};
+use crate::system::{Stop, drives, request_stop};
 
 pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), String> {
     tagfs_winfsp::init()?;
     let (source, drive) = check(source, mount_point)?;
     // 起動の途中で止められてもよいように、合図は先に受け付ける
     let mut stop = Stop::new().map_err(|e| format!("合図を受け取れません: {e}"))?;
+    // 終わったことを unmount に伝えるので、後始末がすべて済んでから破棄する
+    let _running = Running::start(&drive, request_stop)?;
     // 1つ目は終了するまで持ち続ける
     let (_lock, library, report) = open_library(&source, config)?;
     let library = Arc::new(library);
@@ -86,6 +89,27 @@ pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), Str
     }
     say(io::stdout(), "アンマウントしました");
     Ok(())
+}
+
+/// `unmount`。
+pub fn stop(drive: &Path) -> Result<(), String> {
+    let drive = letter(drive)?;
+    session::stop(&drive, || {
+        say(
+            io::stderr(),
+            "残りの書き込みを待っています（もう一度 unmount を実行すると、書き込み中のファイルを待たずに終わります）",
+        );
+    })?;
+    say(io::stdout(), "アンマウントしました");
+    Ok(())
+}
+
+/// `T:` の形にそろえる。
+fn letter(path: &Path) -> Result<String, String> {
+    match drive_letter(&path.to_string_lossy()) {
+        Some(c) => Ok(format!("{c}:")),
+        None => Err(format!("ドライブ文字を指定してください（例: T:）: {}", path.display())),
+    }
 }
 
 /// 正規化した元フォルダと、`T:` の形のドライブ文字を返す。
