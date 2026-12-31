@@ -258,13 +258,13 @@ impl Library {
         let (_, id, _) = self.image_at(node)?;
         let _lock = self.queue.lock(id);
         // 待っている間にタグが付いた画像は消さない
-        self.move_to_trash(id, Image::is_untagged).map(|_| ())
+        self.move_to_trash(id, Image::is_untagged)
     }
 
-    /// 画像をOSのゴミ箱へ移し、置き場所を返す。入れられなければ `.trash/` へ移す。
+    /// 画像をOSのゴミ箱へ移す。入れられなければ `.trash/` へ移す。
     ///
     /// `allowed` が偽なら何もしない。画像を占有した状態で呼ぶこと。
-    pub(crate) fn move_to_trash(&self, id: ImageId, allowed: impl Fn(&Image) -> bool) -> Result<PathBuf> {
+    pub(crate) fn move_to_trash(&self, id: ImageId, allowed: impl Fn(&Image) -> bool) -> Result<()> {
         if !self.queue.is_open(id)
             && let Err(e) = self.write_now(id)
         {
@@ -307,8 +307,13 @@ impl Library {
         }
         self.queue.forget(id);
         self.index_mut().remove(id);
-        info!(target: "operation", "{} を {} へ移しました", image.path.display(), to.display());
-        Ok(to)
+        let path = image.path.display();
+        if in_os {
+            info!(target: "operation", "{path} をゴミ箱へ移しました");
+        } else {
+            info!(target: "operation", "{path} を {} へ移しました", to.display());
+        }
+        Ok(())
     }
 
     /// OSのゴミ箱へ移し、移した先を返す。入れられず、`from` が残っていれば `None`。

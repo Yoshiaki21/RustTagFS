@@ -458,11 +458,9 @@ impl App {
         match (d.action, d.keep) {
             (Action::One, Some(keep)) if keep == a || keep == b => {
                 let remove = if keep == a { b } else { a };
-                let to = self.library.keep_one(keep, remove).map_err(|e| e.to_string())?;
-                info!(
-                    "似た画像を整理しました: 画像 {keep} を残し、{} へ移しました",
-                    to.display()
-                );
+                self.library.keep_one(keep, remove).map_err(|e| e.to_string())?;
+                // もう片方の行き先は、移したところで書いている
+                info!("似た画像を整理しました: 画像 {keep} を残しました");
                 gone.push(remove);
             }
             (Action::One, _) => return Err("残す画像が選ばれていません".into()),

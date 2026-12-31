@@ -9,7 +9,7 @@ use std::io::Read;
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
-use common::{Env, errno, names, trash, until};
+use common::{Env, errno, log, names, trash, until};
 use tagfs_meta::testimg::{jpeg, jpeg_xmp, jxl_codestream, png, png_chunk, png_xmp, xmp};
 use tagfs_meta::{body_hash, read_metadata};
 
@@ -255,6 +255,7 @@ fn 画像の削除() {
     // 移す前に、最新のタグを書き終えている
     assert_eq!(read_metadata(&files[0]).unwrap().subjects, [""; 0]);
     e.stop("-TERM");
+    assert_eq!(log(&e).contains("b.png をゴミ箱へ移しました"), cfg!(not(windows)));
 }
 
 #[cfg(not(windows))]

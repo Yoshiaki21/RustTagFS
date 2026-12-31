@@ -3,7 +3,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::PathBuf;
 
 use rayon::prelude::*;
 use tagfs_meta::{body_hash, read_metadata};
@@ -178,7 +177,7 @@ impl Library {
 
     /// `remove` のタグをすべて `keep` に付け、書けたことを確かめてから、`remove` をOSのゴミ箱へ移す。
     /// 途中で失敗したら、画像は2枚とも残る。
-    pub fn keep_one(&self, keep: ImageId, remove: ImageId) -> Result<PathBuf> {
+    pub fn keep_one(&self, keep: ImageId, remove: ImageId) -> Result<()> {
         if keep == remove {
             return Err(OpError::Denied);
         }
