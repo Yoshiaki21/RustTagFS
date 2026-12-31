@@ -4,6 +4,7 @@
 //! 同じ画像への操作が続いたら、最後の状態だけを書く。
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,11 +12,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tagfs_meta::{TagUpdate, check};
 use tracing::{debug, error, warn};
 
-use crate::db::FileState;
-use crate::index::ImageId;
+use crate::db::{Db, FileState};
+use crate::index::{Image, ImageId};
 use crate::ops::OpError;
-use crate::scan::mtime_nanos;
-use crate::{Library, Node};
+use crate::scan::{mtime_nanos, real_path};
+use crate::tags::folder_name;
+use crate::{Library, Node, names};
 
 /// 外部で保存された画像に書くまで、最後の変更から待つ時間（指示書7章）。
 pub(crate) const SETTLE: Duration = Duration::from_secs(2);
@@ -33,6 +35,8 @@ pub(crate) fn is_recent(mtime: i64) -> bool {
 struct State {
     /// 書き込み待ちの画像と、操作のたびに増える番号
     waiting: HashMap<ImageId, u64>,
+    /// 書く前に、初めて付いたタグのフォルダへ移す画像
+    placing: HashSet<ImageId>,
     /// 書く順番。`waiting` にない画像が残っていることもある
     ready: VecDeque<ImageId>,
     /// `ready` に入っている画像
@@ -93,8 +97,11 @@ impl Drop for ImageLock<'_> {
 }
 
 impl Queue {
-    pub fn new(waiting: HashSet<ImageId>) -> Self {
-        let mut state = State::default();
+    pub fn new(waiting: HashSet<ImageId>, placing: HashSet<ImageId>) -> Self {
+        let mut state = State {
+            placing,
+            ..State::default()
+        };
         for id in waiting {
             state.waiting.insert(id, 0);
             state.list(id);
@@ -126,10 +133,16 @@ impl Queue {
         self.changed.notify_all();
     }
 
+    /// 書く前に、タグのフォルダへ移すことにする。`push` より先に呼ぶこと。
+    pub fn place(&self, id: ImageId) {
+        self.state().placing.insert(id);
+    }
+
     /// 消えた画像を待ちから外す。
     pub fn forget(&self, id: ImageId) {
         let mut s = self.state();
         s.waiting.remove(&id);
+        s.placing.remove(&id);
         s.failures.remove(&id);
         s.notify.remove(&id);
         s.held.remove(&id);
@@ -192,6 +205,19 @@ impl Queue {
     pub fn len(&self) -> usize {
         self.state().waiting.len()
     }
+}
+
+/// ファイルに書くもの。
+#[derive(Default)]
+pub(crate) struct Labels {
+    pub subjects: Vec<String>,
+    /// `<タグ>/<名前>`
+    pub names: Vec<String>,
+}
+
+/// 元フォルダの直下にあるか。
+pub(crate) fn is_at_root(path: &Path) -> bool {
+    path.iter().count() == 1
 }
 
 /// 書き込みスレッド。`finish` で残りを書き終えて止める。
@@ -334,33 +360,125 @@ impl Library {
         }
     }
 
+    /// ファイルに書くタグと、タグごとの名前。
+    pub(crate) fn labels(&self, db: &Db, id: ImageId, image: &Image) -> crate::Result<Labels> {
+        let mut out = Labels::default();
+        {
+            let index = self.index();
+            for (t, tag) in image.tags.iter().filter_map(|t| Some((t, index.tag_name(*t)?))) {
+                out.subjects.push(tag.to_string());
+                if let Some(name) = image.names.get(t) {
+                    out.names.push(format!("{tag}/{name}"));
+                }
+            }
+        }
+        out.subjects.extend(db.other_tags(id)?);
+        Ok(out)
+    }
+
+    /// 元フォルダの直下にある画像を、初めて付いたタグのフォルダへ移す。画像を占有した状態で呼ぶこと。
+    fn place_image(&self, id: ImageId) -> Result<(), OpError> {
+        let mut db = self.db();
+        let result = self.place_with(&mut db, id);
+        // 移しても移せなくても、この1回で終わりにする
+        let tx = db.transaction()?;
+        tx.set_placing(id, false)?;
+        tx.commit()?;
+        result
+    }
+
+    fn place_with(&self, db: &mut Db, id: ImageId) -> Result<(), OpError> {
+        let (image, tag) = {
+            let index = self.index();
+            let Some(image) = index.image(id).cloned() else {
+                return Ok(());
+            };
+            let tag = image.tags.iter().find(|t| index.is_sorted(**t));
+            let Some(tag) = tag.and_then(|t| index.tag_name(*t)).cloned() else {
+                return Ok(());
+            };
+            (image, tag)
+        };
+        let from = self.root().join(&image.path);
+        let found = std::fs::metadata(&from)?;
+        // 外部で編集されている最中の画像は動かさない
+        if !is_at_root(&image.path) || (found.len(), mtime_nanos(&found)?) != (image.size, image.mtime) {
+            return Ok(());
+        }
+        let path = self.free_path(db, &self.tag_dir(&tag)?, &image.file_name());
+        let to = self.root().join(&path);
+        let mut new = image.clone();
+        new.set_path_only(path);
+        // ここで落ちても、次の起動で大きさと更新時刻から移動と分かる
+        tagfs_meta::rename(&from, &to)?;
+        let saved = db.transaction().and_then(|tx| {
+            tx.change(id, &new, false)?;
+            tx.commit()
+        });
+        if let Err(e) = saved {
+            tagfs_meta::rename(&to, &from)?;
+            return Err(e.into());
+        }
+        debug!(target: "operation", "移しました: {} → {}", image.path.display(), new.path.display());
+        self.index_mut().put(id, new);
+        Ok(())
+    }
+
+    /// タグの画像を置くフォルダ（元フォルダからの相対パス）。なければ作る。
+    pub(crate) fn tag_dir(&self, tag: &str) -> std::io::Result<PathBuf> {
+        let name = folder_name(tag);
+        let is_dir = |n: &std::ffi::OsStr| {
+            let m = self.root().join(n).symlink_metadata();
+            // リンクの先は走査しないので使わない
+            m.is_ok_and(|m| m.is_dir())
+        };
+        if is_dir(name.as_ref()) {
+            let path = PathBuf::from(name);
+            return Ok(real_path(self.root(), &path).unwrap_or(path));
+        }
+        // 大文字小文字だけが違うフォルダを並べない。同じ元フォルダを Windows で使うと、片方が見えないため
+        let key = names::caseless(&name);
+        for entry in std::fs::read_dir(self.root())? {
+            let other = entry?.file_name();
+            if names::caseless(&other.to_string_lossy()) == key && is_dir(&other) {
+                return Ok(other.into());
+            }
+        }
+        std::fs::create_dir(self.root().join(&name))?;
+        Ok(name.into())
+    }
+
+    /// `dir` の中の、まだ使われていない場所。
+    pub(crate) fn free_path(&self, db: &Db, dir: &Path, file: &str) -> PathBuf {
+        // 大文字小文字だけが違うファイルを並べない。同じ元フォルダを Windows で使うと、片方を開けないため
+        let used = |n: &str| {
+            let path = dir.join(n);
+            self.root().join(&path).symlink_metadata().is_ok() || db.has_similar_path(&path).unwrap_or(true)
+        };
+        dir.join(names::unique(file, used))
+    }
+
     /// 書き込み待ちなら今すぐ書く。画像を占有した状態で呼ぶこと。ファイルを差し替えたら真を返す。
     /// 外部で保存されたばかりの画像は、書かずに偽を返す。
     pub(crate) fn write_now(&self, id: ImageId) -> Result<bool, OpError> {
         if self.queue.state().is_held(id) {
             return Ok(false);
         }
-        let (number, image, subjects, backup) = {
+        let placing = self.queue.state().placing.remove(&id);
+        if placing && let Err(e) = self.place_image(id) {
+            warn!("画像 {id} をタグのフォルダへ移せません。元の場所に残します: {e}");
+        }
+        let (number, image, labels, backup) = {
             // DBのロックを持つ間に番号とタグを読むので、番号とタグの組が食い違わない
             let db = self.db();
             let Some(number) = self.queue.number(id) else {
                 return Ok(false);
             };
-            let (image, mut subjects) = {
-                let index = self.index();
-                let Some(image) = index.image(id).cloned() else {
-                    return Ok(false);
-                };
-                let names: Vec<String> = image
-                    .tags
-                    .iter()
-                    .filter_map(|t| index.tag_name(*t))
-                    .map(|n| n.to_string())
-                    .collect();
-                (image, names)
+            let Some(image) = self.index().image(id).cloned() else {
+                return Ok(false);
             };
-            subjects.extend(db.other_tags(id)?);
-            (number, image, subjects, db.xmp(id)?)
+            let labels = self.labels(&db, id, &image)?;
+            (number, image, labels, db.xmp(id)?)
         };
         let path = self.root().join(&image.path);
         let found = match std::fs::metadata(&path) {
@@ -382,7 +500,8 @@ impl Library {
             check(&path)?;
         }
         let to = TagUpdate {
-            subjects: &subjects,
+            subjects: &labels.subjects,
+            names: &labels.names,
             image_date: image.shown_time(),
             backup: backup.as_deref(),
             always_restore: false,
@@ -419,7 +538,7 @@ impl Library {
                 s.notify.remove(&id);
             }
         }
-        debug!(target: "operation", "タグを書きました: {} {subjects:?}", image.path.display());
+        debug!(target: "operation", "タグを書きました: {} {:?} {:?}", image.path.display(), labels.subjects, labels.names);
         Ok(w.changed)
     }
 }

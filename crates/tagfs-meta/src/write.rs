@@ -20,6 +20,8 @@ pub const TEMP_PREFIX: &str = ".rusttagfs-tmp-";
 pub struct TagUpdate<'a> {
     /// `dc:subject` のすべて（規則外のタグも含む）
     pub subjects: &'a [String],
+    /// `rusttagfs:Names` のすべて（`<タグ>/<名前>`）
+    pub names: &'a [String],
     /// `rusttagfs:ImageDate`（1970年からのナノ秒）
     pub image_date: i64,
     /// 控えの XMP。ファイルから印が消えていたら、ここから引き継ぐ
@@ -30,7 +32,7 @@ pub struct TagUpdate<'a> {
 
 impl TagUpdate<'_> {
     fn is_done(&self, m: &Metadata) -> bool {
-        m.managed && m.subjects == self.subjects && m.image_date == Some(self.image_date)
+        m.managed && m.subjects == self.subjects && m.names == self.names && m.image_date == Some(self.image_date)
     }
 }
 

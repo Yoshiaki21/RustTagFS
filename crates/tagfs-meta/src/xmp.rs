@@ -8,6 +8,7 @@ pub const NAMESPACE: &str = "https://github.com/Yoshiaki21/RustTagFS/ns/1.0/";
 
 pub(crate) struct Fields {
     pub subjects: Vec<String>,
+    pub names: Vec<String>,
     pub managed: bool,
     pub image_date: Option<i64>,
 }
@@ -17,6 +18,7 @@ pub(crate) fn parse(packet: &[u8]) -> Result<Fields, ()> {
     let meta = read(packet)?;
     Ok(Fields {
         subjects: meta.property_array(DC, "subject").map(|v| v.value).collect(),
+        names: meta.property_array(NAMESPACE, "Names").map(|v| v.value).collect(),
         managed: is_managed(&meta),
         image_date: meta.property_date(NAMESPACE, "ImageDate").and_then(|v| nanos(&v.value)),
     })
@@ -59,6 +61,11 @@ pub(crate) fn update(current: Option<&[u8]>, to: &TagUpdate) -> Result<Vec<u8>, 
         for s in to.subjects {
             meta.append_array_item(DC, &name, &s.as_str().into())?;
         }
+        meta.delete_property(NAMESPACE, "Names")?;
+        let name = XmpValue::from("Names").set_is_array(true);
+        for s in to.names {
+            meta.append_array_item(NAMESPACE, &name, &s.as_str().into())?;
+        }
         meta.set_property(NAMESPACE, "Managed", &"1".into())?;
         meta.set_property(NAMESPACE, "ImageDate", &date_text(to.image_date).as_str().into())?;
         meta.to_string_with_options(ToStringOptions::default().set_padding(0))
@@ -85,6 +92,7 @@ fn others(meta: &XmpMeta) -> Result<Vec<(String, String, XmpValue<String>)>, ()>
     let mut meta = meta.clone();
     let mut remove = |ns, name| meta.delete_property(ns, name).map_err(|_| ());
     remove(DC, "subject")?;
+    remove(NAMESPACE, "Names")?;
     remove(NAMESPACE, "Managed")?;
     remove(NAMESPACE, "ImageDate")?;
     let mut all: Vec<_> = meta

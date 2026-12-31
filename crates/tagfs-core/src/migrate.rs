@@ -18,6 +18,8 @@ use tagfs_meta::{
 };
 use unicode_normalization::UnicodeNormalization;
 
+use crate::index::file_name;
+use crate::library::{is_label, split_labels};
 use crate::scan::{is_os_trash, mtime_nanos};
 use crate::upload::place;
 use crate::{TRASH_DIR, TagName, WORK_DIR, is_target, names};
@@ -62,6 +64,8 @@ pub struct Source {
     image_date: Option<i64>,
     /// 付くタグ
     pub tags: Vec<String>,
+    /// 前に本ソフトで付けた、タグ（比較用の値）ごとの名前
+    names: HashMap<String, String>,
 }
 
 /// 新しい元フォルダに置く画像1枚。
@@ -73,6 +77,8 @@ pub struct Output {
     /// まとめる全ファイル。`keep` を含む
     pub members: Vec<usize>,
     pub tags: Vec<String>,
+    /// タグごとの名前（`<タグ>/<名前>`）。`name` と違うものだけ
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -359,6 +365,12 @@ pub fn plan(from: &Path, map: &Map, progress: Progress) -> Result<Plan, MigrateE
         }
         let folder = folder_of(path);
         let mut tags = folders[&*folder].tags.clone();
+        let names = match meta.managed {
+            true => split_labels(&meta.names, &file_name(path))
+                .map(|(t, n)| (t, n.to_owned()))
+                .collect(),
+            false => HashMap::new(),
+        };
         for s in meta.subjects {
             if !meta.managed {
                 plan.dropped.push((path.clone(), s));
@@ -378,6 +390,7 @@ pub fn plan(from: &Path, map: &Map, progress: Progress) -> Result<Plan, MigrateE
             info: meta.info,
             image_date: meta.image_date,
             tags,
+            names,
         });
     }
     plan.sources = sources;
@@ -471,9 +484,52 @@ fn group(from: &Path, plan: &mut Plan) {
             keep,
             members,
             tags,
+            names: Vec::new(),
         });
     }
     plan.tags = counts.into_iter().collect();
+    name_in_tags(plan);
+}
+
+/// それぞれのタグのフォルダで、今のフォルダでの名前のまま見せるようにする。重なれば番号を付ける。
+fn name_in_tags(plan: &mut Plan) {
+    let mut wanted: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+    for (n, o) in plan.outputs.iter().enumerate() {
+        for t in &o.tags {
+            // 規則外のタグは、フォルダとして見せない
+            let Ok(tag) = TagName::parse(t) else { continue };
+            let name = |i: &usize| {
+                let s = &plan.sources[*i];
+                let name = s.names.get(&tag.key()).cloned().unwrap_or_else(|| file_name(&s.path));
+                (s.tags.contains(t) && is_label(&name, &o.name)).then_some(name)
+            };
+            // 残すファイルにもそのタグが付くなら、その名前を優先する
+            let name = std::iter::once(&o.keep).chain(&o.members).find_map(name);
+            let name = name.unwrap_or_else(|| o.name.clone());
+            wanted.entry(t.clone()).or_default().push((n, name));
+        }
+    }
+    let mut chosen: HashMap<(usize, String), String> = HashMap::new();
+    for (tag, images) in wanted {
+        // 元の名前のまま使えるものを先に決める。Windows でも使えるように、大文字小文字の違いは区別しない
+        let mut used = HashSet::new();
+        let first: Vec<bool> = images.iter().map(|(_, n)| used.insert(names::caseless(n))).collect();
+        for ((n, name), first) in images.into_iter().zip(first) {
+            let name = match first {
+                true => name,
+                false => names::unique(&name, |n| used.contains(&names::caseless(n))),
+            };
+            used.insert(names::caseless(&name));
+            chosen.insert((n, tag.clone()), name);
+        }
+    }
+    for (n, o) in plan.outputs.iter_mut().enumerate() {
+        for t in &o.tags {
+            if let Some(name) = chosen.remove(&(n, t.clone())).filter(|name| *name != o.name) {
+                o.names.push(format!("{t}/{name}"));
+            }
+        }
+    }
 }
 
 impl Plan {
@@ -501,7 +557,7 @@ impl Plan {
         };
         for o in &self.outputs {
             put(&o.name);
-            o.tags.iter().for_each(|t| put(t));
+            o.tags.iter().chain(&o.names).for_each(|t| put(t));
             for i in &o.members {
                 let s = &self.sources[*i];
                 put(&format!("{:?} {} {} {}", s.path, s.size, s.mtime, *i == o.keep));
@@ -515,6 +571,7 @@ impl Plan {
         let s = &self.sources[o.keep];
         TagUpdate {
             subjects: &o.tags,
+            names: &o.names,
             image_date: s.image_date.unwrap_or(s.mtime),
             backup: None,
             always_restore: false,
@@ -625,7 +682,11 @@ fn copy_image(plan: &Plan, o: &Output, n: usize, from: &Path, to: &Path, writer:
     let update = plan.update(o);
     if target.symlink_metadata().is_ok() {
         let m = read_metadata(&target)?;
-        let done = m.managed && m.subjects == o.tags && m.info == s.info && m.image_date == Some(update.image_date);
+        let done = m.managed
+            && m.subjects == o.tags
+            && m.names == o.names
+            && m.info == s.info
+            && m.image_date == Some(update.image_date);
         // 画像本体は、最後の検証で確かめる
         return if done {
             Ok(())
@@ -710,6 +771,8 @@ pub fn verify(plan: &Plan, from: &Path, to: &Path, progress: Progress) -> Vec<Ch
                             Some("画像本体が一致しません".into())
                         } else if !m.managed || !missing.is_empty() {
                             Some(format!("タグが足りません: {}", missing.join("、")))
+                        } else if m.names != o.names {
+                            Some("タグごとの名前が計画と違います".into())
                         } else {
                             None
                         }

@@ -141,7 +141,11 @@ fn タグの付け替えと上書き保存がファイルに届く() {
     }
     library.wait_writes();
     for name in ["a.png", "b.png"] {
-        assert_eq!(read_metadata(&root.join(name)).unwrap().subjects, ["海"], "{name}");
+        assert_eq!(
+            read_metadata(&root.join("海").join(name)).unwrap().subjects,
+            ["海"],
+            "{name}"
+        );
     }
 
     // 縮めた画像で上書きする。XMP とテキストは消えている
@@ -156,15 +160,15 @@ fn タグの付け替えと上書き保存がファイルに届く() {
     library.wait_writes();
     assert_eq!(writers.finish(), 0, "書き残しがない");
     for name in ["a.png", "b.png"] {
-        let m = read_metadata(&root.join(name)).unwrap();
+        let m = read_metadata(&root.join("海").join(name)).unwrap();
         assert_eq!((m.info.width, &m.subjects[..]), (30, &["海".to_owned()][..]), "{name}");
-        let data = fs::read(root.join(name)).unwrap();
+        let data = fs::read(root.join("海").join(name)).unwrap();
         assert!(
             data.windows(10).any(|w| w == b"old prompt"),
             "{name}: プロンプトを引き継ぐ"
         );
     }
-    assert!(fs::metadata(root.join("b.png")).unwrap().permissions().readonly());
+    assert!(fs::metadata(root.join("海/b.png")).unwrap().permissions().readonly());
     let trash = trashed(&root);
     assert_eq!(trash.len(), 2);
     assert!(trash.iter().any(|p| body_hash(p).unwrap() == old), "前の画像が残る");

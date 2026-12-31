@@ -36,6 +36,7 @@ fn tags(v: &[&str]) -> Vec<String> {
 fn update<'a>(subjects: &'a [String], backup: Option<&'a [u8]>) -> TagUpdate<'a> {
     TagUpdate {
         subjects,
+        names: &[],
         image_date: DATE,
         backup,
         always_restore: false,
@@ -155,6 +156,7 @@ fn 直接書いた結果はExifToolと同じになる() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let writer = Writer::new("exiftool");
     let subjects = tags(&["風景", "海 & <空>", "🌊", "a:b", "改行\nあり", "#1"]);
+    let names = tags(&["風景/01 & <空>.png", "🌊/#猫 'x'.jpg"]);
     for direct in samples(a.path()) {
         let name = direct.file_name().unwrap().to_str().unwrap();
         // 組み立てた画像の jbrd は中身が本物ではなく、ExifTool が受け付けない
@@ -165,14 +167,25 @@ fn 直接書いた結果はExifToolと同じになる() {
         fs::copy(&direct, &tool).unwrap();
         let hash = body_hash(&direct).unwrap().unwrap();
         let info = read_metadata(&direct).unwrap().info;
-        for tags in [&subjects[..], &subjects[..1], &[]] {
-            assert!(writer.write(&direct, &update(tags, None)).unwrap().changed);
-            assert!(writer.write_with_exiftool(&tool, &update(tags, None)).unwrap().changed);
+        // 最後から2番目は、名前だけの変更
+        for (tags, names) in [
+            (&subjects[..], &names[..]),
+            (&subjects[..1], &names[..1]),
+            (&subjects[..1], &[]),
+            (&[], &[]),
+        ] {
+            let to = TagUpdate {
+                names,
+                ..update(tags, None)
+            };
+            assert!(writer.write(&direct, &to).unwrap().changed);
+            assert!(!writer.write(&direct, &to).unwrap().changed);
+            assert!(writer.write_with_exiftool(&tool, &to).unwrap().changed);
             assert_eq!(seen(&direct), seen(&tool), "{name}");
             let m = read_metadata(&direct).unwrap();
             assert_eq!(
-                (&m.subjects[..], m.managed, m.image_date),
-                (tags, true, Some(DATE)),
+                (&m.subjects[..], &m.names[..], m.managed, m.image_date),
+                (tags, names, true, Some(DATE)),
                 "{name}"
             );
             assert_eq!((m.xmp_kind, m.info), (XmpKind::Plain, info), "{name}");

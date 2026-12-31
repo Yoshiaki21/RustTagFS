@@ -165,6 +165,7 @@ fn tag(e: &Env, name: &str, tags: &[&str]) {
     let subjects: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
     let to = TagUpdate {
         subjects: &subjects,
+        names: &[],
         image_date: 1_700_000_000_000_000_000,
         backup: None,
         always_restore: false,

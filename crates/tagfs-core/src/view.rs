@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::TagName;
-use crate::index::{Folder, Image, ImageId, Index, TagId};
+use crate::index::{Image, ImageId, Index, TagId};
+use crate::tree::{MAX_PLACES, PlaceId};
 
 pub const TAGGED: &str = "タグあり";
 pub const UNTAGGED: &str = "タグなし";
@@ -15,6 +16,8 @@ pub const UNTAGGED: &str = "タグなし";
 pub enum FolderId {
     Untagged,
     Tag(TagId),
+    /// `.conf/tree.toml` で決めたフォルダ
+    Place(PlaceId),
 }
 
 /// 仮想フォルダの中のもの。同じ画像でも、フォルダが違えば別のものとして扱う。
@@ -48,24 +51,20 @@ pub struct Entry {
 }
 
 impl Node {
-    pub fn parent(self) -> Self {
-        match self {
-            Self::Root | Self::Tagged | Self::Folder(FolderId::Untagged) => Self::Root,
-            Self::Folder(FolderId::Tag(_)) => Self::Tagged,
-            Self::Image(folder, _) => Self::Folder(folder),
-            // フォルダではないので、親を聞かれることはない
-            Self::Upload(_) => Self::Root,
-        }
-    }
-
-    /// 消せるものか。`タグあり`・`タグなし`・ルートは消せない。
+    /// 消せるものか。`タグあり`・`タグなし`・ルートと、ツリーのフォルダは消せない。
     pub fn is_removable(self) -> bool {
-        !matches!(self, Self::Root | Self::Tagged | Self::Folder(FolderId::Untagged))
+        match self {
+            Self::Root | Self::Tagged => false,
+            Self::Folder(folder) => matches!(folder, FolderId::Tag(_)),
+            Self::Image(..) | Self::Upload(_) => true,
+        }
     }
 }
 
 const IMAGE_BITS: u32 = 38;
 const TAG_BITS: u32 = 24;
+/// タグの番号の一番上のビット。立っていれば、ツリーのフォルダ
+const PLACE: u64 = 1 << (TAG_BITS - 1);
 /// 種類を表す最上位の2ビット
 const TAG: u64 = 1 << 62;
 const IMAGE: u64 = 2 << 62;
@@ -74,11 +73,12 @@ const UPLOAD: u64 = 3 << 62;
 /// OS に見せる番号（inode など）。番号だけから元に戻せるので、対応表を持たない。
 /// 「フォルダ × 画像」ごとに別の番号になる。画像とタグの番号はDBで使い回さないので、この番号も使い回されない。
 impl Node {
-    /// 桁に収まらない番号は `None`（画像2700億枚、タグ1600万個まで）。
+    /// 桁に収まらない番号は `None`（画像2700億枚、タグ800万個まで）。
     pub fn number(self) -> Option<u64> {
         let tag_number = |folder| match folder {
             FolderId::Untagged => Some(0),
-            FolderId::Tag(t) => u64::try_from(t).ok().filter(|t| (1..1 << TAG_BITS).contains(t)),
+            FolderId::Tag(t) => u64::try_from(t).ok().filter(|t| (1..PLACE).contains(t)),
+            FolderId::Place(p) => (p < MAX_PLACES).then_some(PLACE | u64::from(p)),
         };
         Some(match self {
             Self::Root => 1,
@@ -95,26 +95,25 @@ impl Node {
 
     pub fn from_number(number: u64) -> Option<Self> {
         let low = |bits: u32, v: u64| (v & ((1 << bits) - 1)) as i64;
+        let folder = |v: u64| match low(TAG_BITS, v) {
+            0 => FolderId::Untagged,
+            t if t as u64 & PLACE != 0 => FolderId::Place((t as u64 & !PLACE) as PlaceId),
+            t => FolderId::Tag(t),
+        };
         match number {
             1 => Some(Self::Root),
             2 => Some(Self::Tagged),
             3 => Some(Self::Folder(FolderId::Untagged)),
             n if n & UPLOAD == UPLOAD => Some(Self::Upload(n & !UPLOAD)),
-            n if n & IMAGE != 0 => {
-                let folder = match low(TAG_BITS, n >> IMAGE_BITS) {
-                    0 => FolderId::Untagged,
-                    t => FolderId::Tag(t),
-                };
-                Some(Self::Image(folder, low(IMAGE_BITS, n)))
-            }
-            n if n & TAG != 0 => Some(Self::Folder(FolderId::Tag(low(TAG_BITS, n)))),
+            n if n & IMAGE != 0 => Some(Self::Image(folder(n >> IMAGE_BITS), low(IMAGE_BITS, n))),
+            n if n & TAG != 0 => Some(Self::Folder(folder(n))),
             _ => None,
         }
     }
 }
 
 impl Image {
-    /// この画像が現れるフォルダ。
+    /// この画像が現れるフォルダ（ツリーのものを除く）。
     pub fn folders(&self) -> Vec<FolderId> {
         if self.is_untagged() {
             return vec![FolderId::Untagged];
@@ -126,6 +125,7 @@ impl Image {
         match folder {
             FolderId::Untagged => self.is_untagged(),
             FolderId::Tag(t) => self.tags.contains(&t),
+            FolderId::Place(_) => false,
         }
     }
 
@@ -135,11 +135,30 @@ impl Image {
 }
 
 impl Index {
-    fn folder(&self, id: FolderId) -> Option<&Folder> {
-        match id {
-            FolderId::Untagged => Some(self.untagged()),
-            FolderId::Tag(tag) => self.tag_folder(tag),
+    pub fn parent(&self, node: Node) -> Node {
+        match node {
+            Node::Folder(FolderId::Tag(_)) => Node::Tagged,
+            Node::Folder(FolderId::Place(p)) => match self.tree.places.get(&p).and_then(|p| p.parent) {
+                Some(p) => Node::Folder(FolderId::Place(p)),
+                None => Node::Root,
+            },
+            Node::Image(folder, _) => Node::Folder(folder),
+            // 書き込み中のものはフォルダではないので、親を聞かれることはない
+            Node::Root | Node::Tagged | Node::Folder(FolderId::Untagged) | Node::Upload(_) => Node::Root,
         }
+    }
+
+    /// 中のものを増やすことも消すこともできないフォルダか（直下と、まとめるだけのフォルダ）。
+    pub fn is_fixed(&self, node: Node) -> bool {
+        match node {
+            Node::Root => true,
+            Node::Folder(FolderId::Place(p)) => self.tree.places.get(&p).is_some_and(|p| p.tags.is_empty()),
+            _ => false,
+        }
+    }
+
+    fn place(&self, parent: Option<PlaceId>, name: &str) -> Option<Node> {
+        Some(Node::Folder(FolderId::Place(self.tree.find(parent, name)?)))
     }
 
     /// 仮想フォルダの、マウント先からの相対パス。なくなっていれば `None`。
@@ -147,6 +166,7 @@ impl Index {
         match id {
             FolderId::Untagged => Some(UNTAGGED.into()),
             FolderId::Tag(tag) => Some(Path::new(TAGGED).join(&**self.tag_name(tag)?)),
+            FolderId::Place(p) => Some(self.tree.places.get(&p)?.path.split('/').collect()),
         }
     }
 
@@ -156,7 +176,7 @@ impl Index {
             Node::Root => match name {
                 TAGGED => Some(Node::Tagged),
                 UNTAGGED => Some(Node::Folder(FolderId::Untagged)),
-                _ => None,
+                _ => self.place(None, name),
             },
             // 前後の空白と NFC の違いは作成時と同じように吸収する。大文字小文字だけが違う名前は、
             // Windows でだけ受け付ける
@@ -167,29 +187,41 @@ impl Index {
                         || TagName::parse(name).is_ok_and(|n| self.tag_name(*id).is_some_and(|t| **t == *n.as_str()))
                 })
                 .map(|id| Node::Folder(FolderId::Tag(id))),
-            // 表は大文字小文字を区別して並んでいるので、Windows では全体の表で探す
-            Node::Folder(id) if cfg!(windows) => self
-                .image_named(name)
-                .filter(|i| self.image(*i).is_some_and(|image| image.is_in(id)))
-                .map(|image| Node::Image(id, image)),
-            Node::Folder(id) => self.folder(id)?.get(name).map(|image| Node::Image(id, image)),
+            Node::Folder(id) => {
+                let place = match id {
+                    FolderId::Place(p) => self.place(Some(p), name),
+                    _ => None,
+                };
+                place.or_else(|| self.folder(id)?.get(name).map(|image| Node::Image(id, image)))
+            }
             Node::Image(..) | Node::Upload(_) => None,
         }
     }
 
-    /// 名前順の一覧。フォルダでないか、なくなっていれば `None`。
+    fn places(&self, parent: Option<PlaceId>) -> impl Iterator<Item = Entry> {
+        self.tree.children(parent).iter().map(|id| Entry {
+            name: self.tree.places[id].name.clone(),
+            node: Node::Folder(FolderId::Place(*id)),
+        })
+    }
+
+    /// 名前順の一覧（ツリーでは、フォルダが先）。フォルダでないか、なくなっていれば `None`。
     pub fn list(&self, node: Node) -> Option<Vec<Entry>> {
         match node {
-            Node::Root => Some(vec![
-                Entry {
-                    name: TAGGED.into(),
-                    node: Node::Tagged,
-                },
-                Entry {
-                    name: UNTAGGED.into(),
-                    node: Node::Folder(FolderId::Untagged),
-                },
-            ]),
+            Node::Root => {
+                let mut out = vec![
+                    Entry {
+                        name: TAGGED.into(),
+                        node: Node::Tagged,
+                    },
+                    Entry {
+                        name: UNTAGGED.into(),
+                        node: Node::Folder(FolderId::Untagged),
+                    },
+                ];
+                out.extend(self.places(None));
+                Some(out)
+            }
             Node::Tagged => {
                 let entry = |(id, name): (TagId, &Arc<str>)| Entry {
                     name: name.clone(),
@@ -204,7 +236,11 @@ impl Index {
                     name: name.clone(),
                     node: Node::Image(id, *image),
                 };
-                Some(self.folder(id)?.entries().iter().map(entry).collect())
+                let images = self.folder(id)?.entries().iter().map(entry);
+                match id {
+                    FolderId::Place(p) => Some(self.places(Some(p)).chain(images).collect()),
+                    _ => Some(images.collect()),
+                }
             }
             Node::Image(..) | Node::Upload(_) => None,
         }
@@ -233,12 +269,14 @@ mod tests {
 
     #[test]
     fn 番号は元に戻せて重ならない() {
-        let (tag, image) = ((1 << TAG_BITS) - 1, (1 << IMAGE_BITS) - 1);
+        let (tag, image) = ((1 << (TAG_BITS - 1)) - 1, (1 << IMAGE_BITS) - 1);
         let folders = [
             FolderId::Untagged,
             FolderId::Tag(1),
             FolderId::Tag(2),
             FolderId::Tag(tag),
+            FolderId::Place(1),
+            FolderId::Place(MAX_PLACES - 1),
         ];
         let mut nodes = vec![Node::Root, Node::Tagged, Node::Upload(1), Node::Upload(1 << 40)];
         for f in folders {

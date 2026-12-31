@@ -5,7 +5,7 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tagfs_core::{Attr, FolderId, Library, Node, OpError, OpenFile, OpenMark};
+use tagfs_core::{Attr, Library, Node, OpError, OpenFile, OpenMark};
 use tracing::{debug, error};
 use windows::Win32::Foundation::{
     HLOCAL, LocalFree, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
@@ -198,12 +198,7 @@ impl TagFs {
         if let Node::Upload(_) = node {
             return self.library.upload_name(node).map(Into::into);
         }
-        let index = self.library.index();
-        match node {
-            Node::Folder(FolderId::Tag(t)) => index.tag_name(t).cloned(),
-            Node::Image(_, id) => index.image(id).map(|i| i.name.clone()),
-            _ => None,
-        }
+        self.library.index().name(node)
     }
 
     fn fill(&self, node: Node, info: &mut FileInfo) -> Result<()> {
@@ -336,7 +331,8 @@ impl FileSystemContext for TagFs {
             let lock = context.dir.acquire(true, None)?;
             let mut out: DirInfo = DirInfo::new();
             if here != Node::Root {
-                for (name, node) in [(".", here), ("..", here.parent())] {
+                let parent = self.library.index().parent(here);
+                for (name, node) in [(".", here), ("..", parent)] {
                     out.reset();
                     self.fill(node, out.file_info_mut())?;
                     out.set_name(name)?;

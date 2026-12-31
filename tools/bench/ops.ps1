@@ -80,7 +80,7 @@ try {
     '{0} 枚のコピー（比較用、ふつうのフォルダへ）: {1:N0}ms' -f $n, (Ms { foreach ($f in $files) { [IO.File]::Copy("$Work\in\new_$f", "$Work\plain\new_$f") } })
     # 閉じたときに確定するので、コピーが終われば元フォルダにある
     '{0} 枚の取り込み: {1:N0}ms' -f $n, (Ms { foreach ($f in $files) { [IO.File]::Copy("$Work\in\new_$f", "$tags\計測1\new_$f") } })
-    if (@(Get-ChildItem "$Work\src\new_*").Count -ne $n) { throw '確定していない画像がある' }
+    if (@(Get-ChildItem -Recurse -File -Filter "new_*" "$Work\src").Count -ne $n) { throw '確定していない画像がある' }
     '{0} 枚の仮想フォルダ内コピー: {1:N0}ms' -f $n, (Ms { foreach ($f in $files) { [IO.File]::Copy("$tags\計測1\new_$f", "$tags\計測2\new_$f") } })
     $big = "$tags\人物"; $many = [IO.Directory]::GetFiles($big).Count
     "$many 枚のタグの改名の応答: {0:N0}ms" -f (Ms { [IO.Directory]::Move($big, "$tags\改名後") })

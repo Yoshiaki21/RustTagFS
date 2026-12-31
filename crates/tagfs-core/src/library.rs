@@ -1,22 +1,23 @@
 //! 元フォルダ・DB・索引をまとめて扱う。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
-use tagfs_meta::{Metadata, Writer, XmpKind, read_metadata};
-use tracing::{info, warn};
+use tagfs_meta::{Format, Metadata, Writer, XmpKind, read_metadata};
+use tracing::{error, info, warn};
 
 use crate::db::{Db, Loaded, Record};
-use crate::index::{Image, ImageId, Index};
+use crate::index::{Image, ImageId, Index, NEW, Names, TagId, file_name};
 use crate::names::fold;
 use crate::queue::{Queue, SETTLE, is_recent};
 use crate::scan::{Found, scan};
+use crate::tree::{self, Tree};
 use crate::upload::{self, Uploads};
-use crate::{Error, FolderId, Node, Result, names, tags};
+use crate::{Error, FolderId, Node, Result, is_target, tags};
 
 /// 起動時に行ったことの件数と時間。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,11 +55,52 @@ pub trait Listener: Send + Sync {
     /// （読み込み中のページを待つと、それに応答するスレッドがなくなって固まることがある）。
     fn forget_size(&self, nodes: &[Node]);
     /// フォルダのこの名前について、覚えていることを捨てること。FUSE の応答中に呼ばれるので、待たずに戻ること。
-    fn changed_name(&self, folder: FolderId, name: &str);
+    fn changed_name(&self, folder: Node, name: &str);
     /// これらのフォルダの中身が変わった。開いているソフトの表示を更新させること。待たずに戻ること。
     fn refresh(&self, folders: &[Node]);
     /// `name` として受け取ったデータを取り込めず、`place` に残した。待たずに戻ること。
     fn failed(&self, _name: &str, _place: &Path) {}
+}
+
+/// 変更を、同じものが見えているすべての場所について伝える。索引を持たずに呼ぶこと。
+pub(crate) struct Teller<'a> {
+    to: &'a dyn Listener,
+    library: &'a Library,
+}
+
+impl Teller<'_> {
+    fn everywhere(&self, nodes: &[Node]) -> Vec<Node> {
+        let index = self.library.index();
+        let all: HashSet<Node> = nodes.iter().flat_map(|n| index.everywhere(*n)).collect();
+        all.into_iter().collect()
+    }
+
+    pub fn rewritten(&self, nodes: &[Node]) {
+        self.to.rewritten(&self.everywhere(nodes));
+    }
+
+    pub fn forget_size(&self, nodes: &[Node]) {
+        self.to.forget_size(&self.everywhere(nodes));
+    }
+
+    pub fn changed_name(&self, folder: Node, name: &str) {
+        for f in self.everywhere(&[folder]) {
+            self.to.changed_name(f, name);
+        }
+    }
+
+    pub fn refresh(&self, folders: &[Node]) {
+        // 複数のタグのフォルダでは、名前が元のタグでのものと違うことがある
+        let gone = self.library.index().take_gone();
+        for (place, name) in gone {
+            self.to.changed_name(Node::Folder(FolderId::Place(place)), &name);
+        }
+        self.to.refresh(&self.everywhere(folders));
+    }
+
+    pub fn failed(&self, name: &str, place: &Path) {
+        self.to.failed(name, place);
+    }
 }
 
 /// 消した画像を入れる、OSのゴミ箱。
@@ -100,6 +142,7 @@ impl Library {
             tags: mut tag_rows,
             mut images,
             mut pending,
+            placing,
         } = db.load()?;
         report.load_time = lap();
 
@@ -142,37 +185,18 @@ impl Library {
                 tx.remove(*id)?;
                 images.remove(id);
             }
-            // 見せない記録の名前も使えないので、DBにある名前をすべて数える
-            let mut used: HashSet<String> = tx.names()?;
+            // 名前を決め直す画像。前の記録があれば、変わっていないフォルダでの名前は保つ
+            let mut settling: Vec<(Option<ImageId>, Settle)> = Vec::new();
             for id in clashes {
-                if let Some(i) = images.get_mut(&id) {
-                    let name = names::unique(&i.name, |n| used.contains(&*fold(n)));
-                    tx.moved(id, &i.path, &name)?;
-                    used.insert(fold(&name).into_owned());
-                    info!("{} の表示名を {name} に変えました（ほかの画像と重なるため）", i.name);
-                    i.name = name.into();
+                if let Some(i) = images.get(&id) {
+                    settling.push((Some(id), Settle::Clash(i.clone())));
                 }
             }
-            for (id, _) in &moves {
-                if let Some(i) = images.get(id) {
-                    used.remove(&*fold(&i.name));
-                }
-            }
-            let wanted = moves
-                .iter()
-                .map(|(_, p)| p)
-                .chain(todo.iter().filter(|t| t.old.is_none()).map(|t| &t.found.path));
-            let mut names = assign_names(wanted, &mut used).into_iter();
-            // 名前を入れ替える移動でも一意の制約に触れないよう、先に仮の名前へ逃がす
-            for (id, _) in &moves {
-                tx.park(*id)?;
-            }
+            // 場所を入れ替える移動でも一意の制約に触れないよう、先に仮の場所へ逃がす
             for (id, path) in moves {
-                let name = names.next().unwrap_or_default();
-                tx.moved(id, &path, &name)?;
-                if let Some(i) = images.get_mut(&id) {
-                    i.path = path;
-                    i.name = name.into();
+                tx.park(id)?;
+                if let Some(i) = images.get(&id) {
+                    settling.push((Some(id), Settle::Moved(i.moved_to(&path))));
                 }
             }
             for (t, meta) in todo.into_iter().zip(read) {
@@ -186,37 +210,86 @@ impl Library {
                 if meta.as_ref().is_some_and(|m| m.xmp_kind == XmpKind::Broken) {
                     warn!("{}: XMPが壊れているため、タグを読めません", t.found.path.display());
                 }
-                let name = match old {
-                    Some((_, i)) => i.name.to_string(),
-                    None => names.next().unwrap_or_default(),
-                };
                 let waiting = old.is_some_and(|(id, _)| pending.contains(&id));
                 let known = old
                     .map(|(id, i)| Ok::<_, Error>((i, tx.was_managed(id)?)))
                     .transpose()?;
-                let (record, restore) = decide(t.found, name, known, waiting, meta, |tag| {
+                let (record, restore) = decide(t.found, known, waiting, meta, |tag| {
                     let (id, new) = tx.tag(tag)?;
                     if new {
                         tag_rows.push((id, tag.as_str().to_owned(), tag.key()));
                     }
                     Ok(id)
                 })?;
-                let old = old.map(|(id, _)| id);
                 match old {
                     Some(_) => report.changed += 1,
                     None => report.added += 1,
                 }
-                let id = tx.put(old, &record)?;
-                if restore {
-                    tx.queue_write(id)?;
-                    pending.insert(id);
-                    report.restored += 1;
+                settling.push((old.map(|(id, _)| id), Settle::Read(Box::new(record), restore)));
+            }
+            let settled: HashSet<ImageId> = settling.iter().filter_map(|(id, _)| *id).collect();
+            let empty = Index::default();
+            let mut names = Names::new(&empty);
+            for (id, i) in images.iter().filter(|(id, _)| !settled.contains(id)) {
+                names.change(*id, None, Some(i));
+            }
+            // 元の名前のまま使えるものを先に確保し、残りに番号を付ける。同じ名前なら、前からあるものが先
+            settling.sort_by_key(|(id, _)| id.unwrap_or(ImageId::MAX));
+            let mut used: HashMap<(FolderId, String), usize> = HashMap::new();
+            for (n, (_, s)) in settling.iter().enumerate() {
+                let i = s.image();
+                for f in i.folders() {
+                    let name = i.name_in(f);
+                    if !names.is_used(f, name, NEW) {
+                        used.entry((f, fold(name).into_owned())).or_insert(n);
+                    }
                 }
-                // 編集ソフトが、まだ書いている途中かもしれない
-                if pending.contains(&id) && is_recent(record.image.mtime) {
-                    recent.push(id);
+            }
+            for (n, (old, mut s)) in settling.into_iter().enumerate() {
+                let before = old.and_then(|id| images.get(&id).cloned());
+                let image = s.image_mut();
+                for f in image.folders() {
+                    let want = image.name_in(f).clone();
+                    if used.get(&(f, fold(&want).into_owned())) == Some(&n) {
+                        continue;
+                    }
+                    // 先に確保された名前も避ける
+                    let taken = |name: &str| {
+                        names.is_used(f, name, NEW) || used.get(&(f, fold(name).into_owned())).is_some_and(|m| *m != n)
+                    };
+                    let last = before.as_ref().filter(|b| b.is_in(f)).map(|b| b.name_in(f).clone());
+                    let name = match last.filter(|b| !taken(b)) {
+                        Some(b) => b,
+                        None => crate::names::unique(&want, taken).into(),
+                    };
+                    if before.as_ref().is_some_and(|b| b.is_in(f) && *b.name_in(f) != name) {
+                        info!("{want} の表示名を {name} に変えました（ほかの画像と重なるため）");
+                    }
+                    image.set_name(f, name);
                 }
-                images.insert(id, record.image);
+                let id = match &s {
+                    Settle::Clash(i) | Settle::Moved(i) => {
+                        let id = old.unwrap_or(NEW);
+                        tx.change(id, i, false)?;
+                        id
+                    }
+                    Settle::Read(record, restore) => {
+                        let id = tx.put(old, record)?;
+                        if *restore {
+                            tx.queue_write(id)?;
+                            pending.insert(id);
+                            report.restored += 1;
+                        }
+                        // 編集ソフトが、まだ書いている途中かもしれない
+                        if pending.contains(&id) && is_recent(record.image.mtime) {
+                            recent.push(id);
+                        }
+                        id
+                    }
+                };
+                let image = s.into_image();
+                names.change(id, None, Some(&image));
+                images.insert(id, image);
             }
             tx.commit()?;
         }
@@ -227,7 +300,14 @@ impl Library {
             .values()
             .filter(|i| i.tags.is_empty() && i.has_other_tags)
             .count();
-        let index = Index::build(tag_rows, images);
+        let tree = Tree::read(root, &Tree::default()).unwrap_or_else(|e| {
+            error!(
+                "{} を読めないため、決めたフォルダを見せず、新しい画像をタグごとのフォルダに分けません: {e}",
+                tree::file(root).display()
+            );
+            Tree::unreadable()
+        });
+        let index = Index::build(tag_rows, images, tree);
         report.index_time = lap();
         info!("起動時の走査: {report:?}");
         if report.hidden > 0 {
@@ -242,7 +322,7 @@ impl Library {
             root: root.to_owned(),
             db: Mutex::new(db),
             index: RwLock::new(index),
-            queue: Queue::new(pending),
+            queue: Queue::new(pending, placing),
             writer: Writer::new(exiftool),
             listener: OnceLock::new(),
             recycler: OnceLock::new(),
@@ -285,8 +365,11 @@ impl Library {
         self.recycler.get().map(|r| &**r)
     }
 
-    pub(crate) fn listener(&self) -> Option<&dyn Listener> {
-        self.listener.get().map(|l| &**l)
+    pub(crate) fn listener(&self) -> Option<Teller<'_>> {
+        self.listener.get().map(|l| Teller {
+            to: &**l,
+            library: self,
+        })
     }
 
     pub fn with_db<T>(&self, f: impl FnOnce(&mut Db) -> T) -> T {
@@ -313,12 +396,51 @@ fn compare(files: Vec<Found>, images: &HashMap<ImageId, Image>) -> (Vec<Todo>, H
     (todo, missing)
 }
 
-/// 前の画像と表示名が重なるもの。CachyOS では並べられる `a.png` と `A.png` が、Windows では重なる。
+/// 起動時に、名前を決めてから記録する画像。
+enum Settle {
+    Clash(Image),
+    Moved(Image),
+    /// 中身を読んだもの。真なら、DBの内容をファイルへ書き戻す
+    Read(Box<Record>, bool),
+}
+
+impl Settle {
+    fn image(&self) -> &Image {
+        match self {
+            Self::Clash(i) | Self::Moved(i) => i,
+            Self::Read(r, _) => &r.image,
+        }
+    }
+
+    fn image_mut(&mut self) -> &mut Image {
+        match self {
+            Self::Clash(i) | Self::Moved(i) => i,
+            Self::Read(r, _) => &mut r.image,
+        }
+    }
+
+    fn into_image(self) -> Image {
+        match self {
+            Self::Clash(i) | Self::Moved(i) => i,
+            Self::Read(r, _) => r.image,
+        }
+    }
+}
+
+/// 同じフォルダの中で、前の画像と名前が重なるもの。CachyOS では並べられる `a.png` と `A.png` が、
+/// Windows では重なる。前に見せられなかった画像の名前が、その間に使われていることもある。
 fn find_clashes(images: &HashMap<ImageId, Image>, missing: &HashSet<ImageId>) -> Vec<ImageId> {
     let mut ids: Vec<ImageId> = images.keys().copied().filter(|id| !missing.contains(id)).collect();
     ids.sort_unstable();
-    let mut seen = HashSet::new();
-    ids.retain(|id| !seen.insert(fold(&images[id].name)));
+    let mut seen = HashSet::with_capacity(ids.len());
+    ids.retain(|id| {
+        let image = &images[id];
+        let mut clash = false;
+        for f in image.folders() {
+            clash |= !seen.insert((f, fold(image.name_in(f))));
+        }
+        clash
+    });
     ids
 }
 
@@ -380,34 +502,29 @@ fn pair_by(
         .collect()
 }
 
-/// 新しい画像の表示名を決める。元の名前のまま使えるものを先に確保し、残りに番号を付ける。
-fn assign_names<'a>(paths: impl Iterator<Item = &'a PathBuf>, used: &mut HashSet<String>) -> Vec<String> {
-    let wanted: Vec<String> = paths
-        .map(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        })
-        .collect();
-    let free: Vec<bool> = wanted.iter().map(|n| used.insert(fold(n).into_owned())).collect();
-    let mut out = Vec::with_capacity(wanted.len());
-    for (name, free) in wanted.into_iter().zip(free) {
-        let name = if free {
-            name
-        } else {
-            names::unique(&name, |n| used.contains(&*fold(n)))
-        };
-        used.insert(fold(&name).into_owned());
-        out.push(name);
-    }
-    out
+/// `rusttagfs:Names` のうち、使えるもの。タグ（比較用の値）と名前の組にする。
+pub(crate) fn split_labels<'a>(labels: &'a [String], file: &str) -> impl Iterator<Item = (String, &'a str)> {
+    labels.iter().filter_map(move |l| {
+        let (tag, name) = l.split_once('/')?;
+        let tag = tags::TagName::parse(tag).ok()?;
+        is_label(name, file).then(|| (tag.key(), name))
+    })
+}
+
+/// 実ファイルが `file` の画像を、フォルダの中で `name` と見せてよいか。
+pub(crate) fn is_label(name: &str, file: &str) -> bool {
+    is_target(name)
+        && !name.starts_with('.')
+        && name.len() <= 255
+        && !name.contains(|c: char| c == '/' || c.is_control())
+        && Format::from_extension(name) == Format::from_extension(file)
 }
 
 /// 読み取った内容とDBの記録から、画像の新しい状態を決める（指示書7章と docs/決定事項.md）。
+/// 名前がほかの画像と重ならないようにするのは、呼び出し側で行うこと。
 /// `old` は、前の記録と、そのとき印があったか。2つ目の戻り値が真なら、DBの内容をファイルへ書き戻す必要がある。
 pub(crate) fn decide(
     found: Found,
-    name: String,
     old: Option<(&Image, bool)>,
     waiting: bool,
     meta: Option<Metadata>,
@@ -415,13 +532,15 @@ pub(crate) fn decide(
 ) -> Result<(Record, bool)> {
     let info = meta.as_ref().map(|m| m.info);
     let managed = meta.as_ref().is_some_and(|m| m.managed);
+    let file = file_name(&found.path);
     let mut image = Image {
         path: found.path,
-        name: name.into(),
+        name: file.as_str().into(),
         size: found.size,
         mtime: found.mtime,
         image_date: None,
         tags: Vec::new(),
+        names: BTreeMap::new(),
         has_other_tags: false,
     };
     let subjects = meta.as_ref().map(|m| &m.subjects[..]).unwrap_or_default();
@@ -431,6 +550,8 @@ pub(crate) fn decide(
     if let Some((old, _)) = old.filter(|(_, had)| waiting || lost(*had)) {
         // 書き込み待ちか、編集で印が消えた。タグはDBを正とする。控えの XMP は上書きしない
         image.tags.clone_from(&old.tags);
+        image.names.clone_from(&old.names);
+        image.name = old.name.clone();
         image.image_date = old.image_date;
         image.has_other_tags = old.has_other_tags;
         // 読めない画像には書き戻せない。次に変わったときに改めて判断する
@@ -446,11 +567,18 @@ pub(crate) fn decide(
             restore,
         ));
     }
+    let labels = meta.as_ref().map(|m| &m.names[..]).unwrap_or_default();
+    let labels: HashMap<String, &str> = split_labels(labels, &file).collect();
     for tag in &usable {
-        image.tags.push(tag_id(tag)?);
+        let id: TagId = tag_id(tag)?;
+        let name = labels.get(&tag.key()).copied().unwrap_or(&file);
+        image.add_tag(id, name.into());
     }
     image.has_other_tags = !others.is_empty();
     image.image_date = meta.as_ref().and_then(|m| m.image_date);
+    if let Some((old, _)) = old.filter(|(o, _)| o.is_untagged() && image.tags.is_empty()) {
+        image.name = old.name.clone();
+    }
     let xmp = meta.and_then(|m| m.xmp);
     Ok((
         Record {

@@ -59,6 +59,15 @@ case $scenario in
   rename) open w --select "$t/風景/a.png"; mark "F2で改名"; act w renamefile; "$here/keys.py" z z Return; settle; shot 1 ;;
   newdir) open w "$t"; mark "フォルダを作る"; act w create_dir; "$here/keys.py" ctrl+a z z Return; settle; shot 1 ;;
   rendir) open w --select "$t/風景"; mark "F2で改名"; act w renamefile; "$here/keys.py" z z Return; settle; shot 1 ;;
+  # 以下は実物だけ。seed/.conf/tree.toml に、景色 = 風景、親/景色 = 風景、両方 = [風景, 海] を書いておく
+  tree-list) open w "$mnt"; shot 1; act w view_redisplay; open v "$mnt/景色"; shot 2 ;;
+  union-move) transfer edit_cut "$mnt/両方/a.png" "$out" 1; open w "$mnt/両方"; shot 2; ls "$out" "$mnt/両方" >"$work/out.txt" ;;
+  union-delete) open w --select "$mnt/両方/a.png"; act w deletefile; shot 1 ;;
+  union-rename) open w --select "$mnt/両方/a.png"; act w renamefile; "$here/keys.py" z z Return; settle; shot 1; ls "$mnt/両方" "$t/風景" >"$work/out.txt" ;;
+  tree-rename) open w --select "$mnt/景色/a.png"; act w renamefile; "$here/keys.py" z z Return; settle; shot 1; ls "$mnt/景色" "$mnt/親/景色" "$t/風景" >"$work/out.txt" ;;
+  tree-deldir) open w --select "$mnt/景色"; act w deletefile; shot 1 ;;
+  tree-delsub) open w --select "$mnt/親/景色"; act w deletefile; shot 1 ;;
+  tree-trashsub) open w --select "$mnt/親/景色"; act w movetotrash; shot 1 ;;
   # 実物で、元フォルダの変更が開いたままの Dolphin に出るかを見る
   watch) open w "$t/風景"; shot 0
     cp "$out/new.png" "$work/seed/ext1.png"; exiftool -q -m -overwrite_original -XMP-dc:Subject=風景 "$work/seed/ext1.png"; settle; shot 1-add

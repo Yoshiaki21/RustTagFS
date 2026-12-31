@@ -55,11 +55,12 @@
 | Dolphin・cp・mv が出す呼び出しと設計への影響 | `docs/dolphin調査.md` |
 | ほかのソフトがタグを読むための仕様（書き方を変えたら直す） | `docs/タグ仕様.md` |
 | 起動時の突き合わせ、タグの復元の判断 | `crates/tagfs-core/src/library.rs` |
-| メモリの索引（フォルダごとの表） | `crates/tagfs-core/src/index.rs` |
+| メモリの索引（フォルダごとの表、タグごとの名前、名前の重なりの判定） | `crates/tagfs-core/src/index.rs` |
+| フォルダツリーの定義（`.conf/tree.toml` の解析、タグ名の書き換え） / 見本 | `crates/tagfs-core/src/tree.rs`、`docs/tree.toml` |
 | 仮想フォルダでの操作（作成・移動・改名・削除・開く） | `crates/tagfs-core/src/ops.rs` |
 | 受け取り（取り込み・コピー・上書き保存）、重複の判定、開いたファイルの読み書き | `crates/tagfs-core/src/upload.rs` |
 | 元フォルダの監視（追加・変更・移動・削除の反映） | `crates/tagfs-core/src/watch.rs` |
-| 裏での書き込み（待ち行列、再試行、終了時の書き切り） | `crates/tagfs-core/src/queue.rs` |
+| 裏での書き込み（待ち行列、再試行、終了時の書き切り）、初めて付いたタグのフォルダへの移動 | `crates/tagfs-core/src/queue.rs` |
 | 上書き前の画像の片付け（完全に消すのはここだけ） / `clean` コマンド | `crates/tagfs-core/src/clean.rs`、`crates/rusttagfs/src/clean.rs` |
 | OSのゴミ箱へ移す（Linux / Windows） | `crates/rusttagfs/src/recycle/{linux,windows}.rs` |
 | DBの表と読み書き、1日1回の控え | `crates/tagfs-core/src/db.rs` |
@@ -88,7 +89,7 @@
 | OSごとに違う機能（空き容量・ブラウザ・終了の合図） | `crates/rusttagfs/src/system.rs` |
 | 設定の項目 / 見本 / 書くログの選び方 | `crates/rusttagfs/src/config.rs`、`docs/config.toml`、`crates/rusttagfs/src/log.rs` |
 | systemd ユーザーサービスの例 / タスクスケジューラの例 / 使い方と実測値 | `docs/rusttagfs.service`、`docs/rusttagfs-task.xml`、`README.md` |
-| 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 監視と設定 / 移行 / 似た画像 / 終了と画面なしの起動 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,watch,migrate,similar,session,common/mod}.rs` |
+| 実際にマウントする結合テスト（表示 / 操作 / フォルダツリーと保存先 / 取り込みと上書き / 監視と設定 / 移行 / 似た画像 / 終了と画面なしの起動 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,tree,import,watch,migrate,similar,session,common/mod}.rs` |
 | 一覧 / タグ操作と取り込み（それぞれ Linux / Windows） / 移行の速度の計測 | `tools/bench/{list.sh,list.ps1,ops.py,ops.ps1,migrate.sh}` |
 | Dolphin / Windows での手動確認の手順 | `docs/手動確認.md`、`docs/手動確認-windows.md` |
 | CachyOS と Windows で同じ元フォルダ（NTFS）を使う手動確認の手順 | `docs/手動確認-ntfs.md` |
@@ -123,7 +124,7 @@
 
 受け取り（取り込み・コピー・上書き保存）
 - `.rusttagfs/staging/` に受け、閉じるとき（`flush`）か改名で検査して確定する。空のファイルは確定せずに待つ
-- 確定後10秒は、番号が付いた・1枚にまとめた画像も書いた名前で通じる（`cp -p` などが直後に触るため）。その名前への書き込みは別の画像として受ける
+- 確定後10秒は、違う名前で見えることになった画像も、書いた名前で通じる（`cp -p` などが直後に触るため）。その名前への書き込みは別の画像として受ける
 - 上書き保存はタグと、消えた XMP・PNG のテキストを引き継ぐ（寸法などは引き継がない）
 - 強制終了で残った `staging/` の中身は、次の起動で `failed/` へ移す
 
@@ -136,9 +137,15 @@
 - 前から印のない画像に外部でタグが付いたら、ファイルに従う（「編集で消えた」のではないため）
 
 見え方と操作
-- `タグあり/<タグ>/` と `タグなし/` を平らに見せる。同名は `name (2).jpg` とし、番号は全体で一意にしてDBに保存
+- `タグあり/<タグ>/` と `タグなし/` を平らに見せる。その横に `.conf/tree.toml` のフォルダを並べる
+- 名前は「フォルダ×画像」ごとに持ち、重なりもフォルダごとに調べる。同名は `name (2).jpg` とし、DBに保存する。DBと XMP（`rusttagfs:Names`）に持つのは、実ファイル名と違うタグでの名前だけ
+- タグのあるフォルダでの改名はそのタグでの名前、`タグなし` での改名は実ファイル名を変える（お気に入りなどの並び順を、実ファイルを変えずに変えるため）
+- ツリーの場所は `Index::plain` で元のタグのフォルダに直してから扱う。表示の更新は `Teller` が、同じものが見える全部の場所へ広げる
+- 複数のタグのフォルダ（Union）は見せるだけ。削除は成功を返して何もしない（外への移動の最後の削除と見分けられないため）
+- 直下と、まとめるだけのフォルダは 0555 に見せる（Dolphin はフォルダを消す前に中の画像を消すため）
 - Windows では、表示名も大文字小文字を区別しない（比較は `names::fold` を通す。DBでは、OSによらない `caseless` 列で探す）
 - タグ名は NFC・UTF-16で64文字まで・大文字小文字を区別しない。規則外のタグは見せず、消しもしない
+- 新しい画像は `<元フォルダ>/<初めて付いたタグ>/` に置く。直下のタグなしの画像も、初めてタグが付いたら移す。それ以外は動かさない。`exclude` のタグは数えない
 - 移動は「付けて外す」を1回の書き込みで行う。`タグなし` への移動は元のタグだけ、コピーは全タグを外す
 
 タグ操作と書き込み
@@ -157,7 +164,7 @@ DBの置き場所
 - 変更がなければ、2回目以降の起動で画像の中身を読まない
 
 タグの保存
-- XMP の `dc:subject` と `rusttagfs:Managed` / `rusttagfs:ImageDate` だけを書き換える。画像本体とほかのメタデータは1バイトも変えない。IPTC は書かない
+- XMP の `dc:subject` と `rusttagfs:{Managed,ImageDate,Names}` だけを書き換える。画像本体とほかのメタデータは1バイトも変えない。IPTC は書かない
 - 一時ファイル → fsync → rename。DBにも同じタグとXMPの控えを持ち、編集で消えたら書き戻す
 - ロックは「受け取り（io → importing）→ 画像ごと（queue）→ DB → 索引」の順に取る（逆に取ると互いに待ち続ける）。索引はDBのロックを持って変える
 - `clean` コマンドはDBに書かない（マウント中のプロセスの書き込みを失敗させないため）。記録は次のマウントで消す
@@ -193,6 +200,8 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 
 ### 6. 既知の制約・注意点
 
+- タグを持つツリーのフォルダの下のフォルダは、Dolphin で完全削除すると中の画像のタグが外れる（親を読み取り専用にできないため）
+- Linux で Windows 向けのコードを調べるには、作業用の写しで `winfsp` の機能を `system` から `docsrs` に変え、`RUSTC_BOOTSTRAP=1` と、空のファイルを作るだけの `cl`・`lib` を使って `cargo clippy --target x86_64-pc-windows-msvc` を実行する（型検査だけ。テストは動かない）
 - **本物の画像フォルダをマウントしない**。テスト画像はその場で生成し、著作物をリポジトリに入れない
 - fuser の `Subtype` は指定しない（種別が `fuse.*` だと Dolphin がサムネイルを出さない）
 - `readdirplus` は `.` と `..` を必ず返す（ないと空のフォルダに貼り付けられない）

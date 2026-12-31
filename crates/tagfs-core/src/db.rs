@@ -3,7 +3,7 @@
 //! タグ操作では、ファイルより先にここへ記録する。`pending_writes` にある画像は、
 //! ファイルへの書き込みがまだ済んでおらず、DBのタグを正とする（docs/決定事項.md）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,12 +14,12 @@ use flate2::write::ZlibEncoder;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tagfs_meta::{Format, ImageInfo};
 
-use crate::index::{Image, ImageId, TagId};
-use crate::names::{caseless, fold};
+use crate::index::{Image, ImageId, TagId, file_name};
+use crate::names::caseless;
 use crate::similar::{Compared, Known, Looks, hash_bytes, hash_from};
 use crate::{Error, Result, TagName};
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 /// 版1
 const SCHEMA: &str = "
@@ -96,6 +96,35 @@ CREATE TABLE overwritten (
 ) WITHOUT ROWID;
 ";
 
+/// 名前をタグごとに持つ（版5）。
+///
+/// 表示名は全体で一意ではなくなった。`caseless` は、大文字小文字の違いをなくした**パス**に変えた。
+/// 列の制約は変えられないので、表を作り直す。
+const NAMES: &str = "
+CREATE TABLE images_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE,      -- 元フォルダからの相対パス（区切りは /）
+    caseless TEXT NOT NULL,         -- 大文字小文字の違いをなくしたパス
+    name TEXT NOT NULL,             -- `タグなし` での名前。タグがあれば、実ファイルの名前
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,         -- ナノ秒
+    image_date INTEGER,             -- ナノ秒
+    managed INTEGER NOT NULL,
+    format TEXT, width INTEGER, height INTEGER, body_len INTEGER,  -- 読めない画像では NULL
+    body_hash BLOB                  -- 必要になってから計算する
+);
+INSERT INTO images_new SELECT id, path, '', name, size, mtime, image_date, managed,
+    format, width, height, body_len, body_hash FROM images;
+DROP TABLE images;
+ALTER TABLE images_new RENAME TO images;
+CREATE INDEX images_body ON images (format, width, height, body_len);
+CREATE INDEX images_caseless ON images (caseless);
+-- そのタグのフォルダでの名前。実ファイルの名前と同じなら NULL
+ALTER TABLE image_tags ADD COLUMN name TEXT;
+-- 1 なら、書く前に、初めて付いたタグのフォルダへ移す
+ALTER TABLE pending_writes ADD COLUMN place INTEGER NOT NULL DEFAULT 0;
+";
+
 /// 上書き保存の前の画像1枚の記録。
 pub(crate) struct Overwritten {
     pub path: String,
@@ -131,16 +160,9 @@ pub(crate) struct Loaded {
     pub tags: Vec<(TagId, String, String)>,
     pub images: HashMap<ImageId, Image>,
     pub pending: HashSet<ImageId>,
+    /// `pending` のうち、初めて付いたタグのフォルダへ移すもの
+    pub placing: HashSet<ImageId>,
 }
-
-/// 表示名で探す条件。Windows では大文字小文字を区別しない
-const NAMED: &str = if cfg!(windows) {
-    CASELESS_NAMED
-} else {
-    "SELECT 1 FROM images WHERE name = ?1"
-};
-
-const CASELESS_NAMED: &str = "SELECT 1 FROM images WHERE caseless = ?1";
 
 /// 残しておく控えの数
 const BACKUPS: usize = 7;
@@ -199,7 +221,8 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // 応答した時点でディスクに届いているようにする。タグの最新の状態はDBにしかないため
         conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.pragma_update(None, "foreign_keys", true)?;
+        // 表を作り直す間に、参照している表の中身が消えないようにする。トランザクションの中では変えられない
+        conn.pragma_update(None, "foreign_keys", false)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if !(0..=VERSION).contains(&version) {
             return Err(Error::NewerDb(version));
@@ -214,12 +237,15 @@ impl Db {
             }
             if version < 3 {
                 tx.execute_batch(CASELESS)?;
-                fill_caseless(&tx)?;
             }
-            tx.execute_batch(OVERWRITTEN)?;
+            if version < 4 {
+                tx.execute_batch(OVERWRITTEN)?;
+            }
+            split_names(&tx)?;
             tx.pragma_update(None, "user_version", VERSION)?;
             tx.commit()?;
         }
+        conn.pragma_update(None, "foreign_keys", true)?;
         Ok(Self { conn })
     }
 
@@ -240,6 +266,7 @@ impl Db {
                 mtime: r.get(4)?,
                 image_date: r.get(5)?,
                 tags: Vec::new(),
+                names: BTreeMap::new(),
                 has_other_tags: false,
             };
             Ok((r.get(0)?, image))
@@ -250,11 +277,14 @@ impl Db {
         }
         let mut q = self
             .conn
-            .prepare("SELECT image_id, tag_id FROM image_tags ORDER BY image_id, position")?;
+            .prepare("SELECT image_id, tag_id, name FROM image_tags ORDER BY image_id, position")?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
             if let Some(i) = out.images.get_mut(&r.get(0)?) {
                 i.tags.push(r.get(1)?);
+                if let Some(name) = r.get::<_, Option<String>>(2)? {
+                    i.names.insert(r.get(1)?, name.into());
+                }
             }
         }
         let mut q = self.conn.prepare("SELECT DISTINCT image_id FROM other_tags")?;
@@ -264,8 +294,14 @@ impl Db {
                 i.has_other_tags = true;
             }
         }
-        let mut q = self.conn.prepare("SELECT image_id FROM pending_writes")?;
-        out.pending = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut q = self.conn.prepare("SELECT image_id, place FROM pending_writes")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            out.pending.insert(r.get(0)?);
+            if r.get(1)? {
+                out.placing.insert(r.get(0)?);
+            }
+        }
         Ok(out)
     }
 
@@ -410,14 +446,10 @@ impl Db {
         Ok(())
     }
 
-    /// この表示名が使われているか。今回見せていない画像も数える。
-    pub(crate) fn has_name(&self, name: &str) -> Result<bool> {
-        Ok(self.conn.prepare_cached(NAMED)?.exists([fold(name)])?)
-    }
-
-    /// 大文字小文字だけが違うものも含めて、この表示名が使われているか。
-    pub(crate) fn has_similar_name(&self, name: &str) -> Result<bool> {
-        Ok(self.conn.prepare_cached(CASELESS_NAMED)?.exists([caseless(name)])?)
+    /// この場所に画像の記録があるか。大文字小文字だけが違う場所も含める。
+    pub(crate) fn has_similar_path(&self, path: &Path) -> Result<bool> {
+        let mut q = self.conn.prepare_cached("SELECT 1 FROM images WHERE caseless = ?1")?;
+        Ok(q.exists([caseless(&db_path(path))])?)
     }
 
     /// 画像情報。読めなかった画像では `None`。
@@ -478,13 +510,13 @@ impl Tx<'_> {
             r.info.map(|x| x.width),
             r.info.map(|x| x.height),
             r.info.map(|x| x.body_len),
-            caseless(&i.name),
+            caseless(&db_path(&i.path)),
         ])?;
         if let Some(id) = id {
             self.forget_looks(id)?;
         }
         let id = id.unwrap_or_else(|| self.0.last_insert_rowid());
-        self.set_tags(id, &i.tags)?;
+        self.set_tags(id, i)?;
         if let Some(others) = &r.other_tags {
             self.0
                 .prepare_cached("DELETE FROM other_tags WHERE image_id = ?1")?
@@ -577,8 +609,14 @@ impl Tx<'_> {
         let mut q = self
             .0
             .prepare_cached("UPDATE images SET path = ?2, name = ?3, image_date = ?4, caseless = ?5 WHERE id = ?1")?;
-        q.execute(params![id, db_path(&i.path), &*i.name, i.image_date, caseless(&i.name)])?;
-        self.set_tags(id, &i.tags)?;
+        q.execute(params![
+            id,
+            db_path(&i.path),
+            &*i.name,
+            i.image_date,
+            caseless(&db_path(&i.path))
+        ])?;
+        self.set_tags(id, i)?;
         if write { self.queue_write(id) } else { Ok(()) }
     }
 
@@ -595,29 +633,17 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn set_tags(&self, id: ImageId, tags: &[TagId]) -> Result<()> {
+    fn set_tags(&self, id: ImageId, i: &Image) -> Result<()> {
         self.0
             .prepare_cached("DELETE FROM image_tags WHERE image_id = ?1")?
             .execute([id])?;
-        let mut q = self.0.prepare_cached("INSERT INTO image_tags VALUES (?1, ?2, ?3)")?;
-        for (n, tag) in tags.iter().enumerate() {
-            q.execute(params![id, tag, n as i64])?;
-        }
-        Ok(())
-    }
-
-    /// 中身が同じまま場所だけが変わった画像。
-    pub fn moved(&self, id: ImageId, path: &Path, name: &str) -> Result<()> {
         let mut q = self
             .0
-            .prepare_cached("UPDATE images SET path = ?2, name = ?3, caseless = ?4 WHERE id = ?1")?;
-        q.execute(params![id, db_path(path), name, caseless(name)])?;
+            .prepare_cached("INSERT INTO image_tags VALUES (?1, ?2, ?3, ?4)")?;
+        for (n, tag) in i.tags.iter().enumerate() {
+            q.execute(params![id, tag, n as i64, i.names.get(tag).map(|n| &**n)])?;
+        }
         Ok(())
-    }
-
-    /// この表示名が使われているか。今回見せていない画像も数える。
-    pub fn has_name(&self, name: &str) -> Result<bool> {
-        Ok(self.0.prepare_cached(NAMED)?.exists([fold(name)])?)
     }
 
     /// 画像本体のハッシュを記録する。
@@ -653,6 +679,7 @@ impl Tx<'_> {
                 mtime: r.get(3)?,
                 image_date: r.get(4)?,
                 tags: Vec::new(),
+                names: BTreeMap::new(),
                 has_other_tags: r.get(5)?,
             };
             Ok((r.get(0)?, image, r.get(6)?))
@@ -662,24 +689,22 @@ impl Tx<'_> {
         };
         let mut q = self
             .0
-            .prepare_cached("SELECT tag_id FROM image_tags WHERE image_id = ?1 ORDER BY position")?;
-        image.tags = q.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            .prepare_cached("SELECT tag_id, name FROM image_tags WHERE image_id = ?1 ORDER BY position")?;
+        let mut rows = q.query([id])?;
+        while let Some(r) = rows.next()? {
+            image.tags.push(r.get(0)?);
+            if let Some(name) = r.get::<_, Option<String>>(1)? {
+                image.names.insert(r.get(0)?, name.into());
+            }
+        }
         Ok(Some((id, image, waiting)))
     }
 
-    /// 使われている表示名のすべて（`fold` した値）。
-    pub fn names(&self) -> Result<HashSet<String>> {
-        let mut q = self.0.prepare("SELECT name FROM images")?;
-        let rows = q.query_map([], |r| Ok(fold(r.get_ref(0)?.as_str()?).into_owned()))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// 名前とパスを、ほかと重ならない仮の値にする。続けて `moved` を呼ぶこと。
+    /// パスを、ほかと重ならない仮の値にする。続けて `change` を呼ぶこと。
     pub fn park(&self, id: ImageId) -> Result<()> {
-        let mut q = self.0.prepare_cached(
-            "UPDATE images SET path = '/' || id, name = '/' || id, caseless = '/' || id WHERE id = ?1",
-        )?;
-        q.execute([id])?;
+        self.0
+            .prepare_cached("UPDATE images SET path = '/' || id WHERE id = ?1")?
+            .execute([id])?;
         Ok(())
     }
 
@@ -701,8 +726,16 @@ impl Tx<'_> {
     /// ファイルへの書き込み待ちにする。
     pub fn queue_write(&self, id: ImageId) -> Result<()> {
         self.0
-            .prepare_cached("INSERT OR IGNORE INTO pending_writes VALUES (?1)")?
+            .prepare_cached("INSERT OR IGNORE INTO pending_writes (image_id) VALUES (?1)")?
             .execute([id])?;
+        Ok(())
+    }
+
+    /// 書き込み待ちの画像を、書く前にタグのフォルダへ移すかどうかを決める。
+    pub fn set_placing(&self, id: ImageId, on: bool) -> Result<()> {
+        self.0
+            .prepare_cached("UPDATE pending_writes SET place = ?2 WHERE image_id = ?1")?
+            .execute(params![id, on])?;
         Ok(())
     }
 
@@ -711,14 +744,31 @@ impl Tx<'_> {
     }
 }
 
-fn fill_caseless(tx: &Transaction) -> Result<()> {
-    let mut all = tx.prepare("SELECT id, name FROM images")?;
-    let rows: Vec<(ImageId, String)> = all
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+/// 版5にする。それぞれのフォルダで見えている名前は変えない。
+fn split_names(tx: &Transaction) -> Result<()> {
+    // 消した画像の番号を使い回さないよう、最後の番号を引き継ぐ
+    let last = "SELECT seq FROM sqlite_sequence WHERE name = 'images'";
+    let last: Option<i64> = tx.query_row(last, [], |r| r.get(0)).optional()?;
+    tx.execute_batch(NAMES)?;
+    if let Some(last) = last {
+        tx.execute("DELETE FROM sqlite_sequence WHERE name = 'images'", [])?;
+        tx.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('images', ?1)", [last])?;
+    }
+    let mut all = tx.prepare(
+        "SELECT id, path, name, EXISTS (SELECT 1 FROM image_tags WHERE image_id = id)
+             OR EXISTS (SELECT 1 FROM other_tags WHERE image_id = id) FROM images",
+    )?;
+    let rows: Vec<(ImageId, String, String, bool)> = all
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut q = tx.prepare("UPDATE images SET caseless = ?2 WHERE id = ?1")?;
-    for (id, name) in rows {
-        q.execute(params![id, caseless(&name)])?;
+    let mut set = tx.prepare("UPDATE images SET caseless = ?2, name = ?3 WHERE id = ?1")?;
+    let mut keep = tx.prepare("UPDATE image_tags SET name = ?2 WHERE image_id = ?1")?;
+    for (id, path, name, tagged) in rows {
+        let file = file_name(Path::new(&path));
+        if tagged && file != name {
+            keep.execute(params![id, name])?;
+        }
+        set.execute(params![id, caseless(&path), if tagged { &file } else { &name }])?;
     }
     Ok(())
 }

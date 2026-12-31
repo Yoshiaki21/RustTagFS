@@ -57,7 +57,7 @@ function Show-Tree {
         Mark "結果 $($d.Substring(3)): $(([IO.Directory]::GetFiles($d) | Split-Path -Leaf) -join ', ')"
     }
     $src = Join-Path (Split-Path $script:Log) 'src'
-    Mark "結果 元フォルダ: $(([IO.Directory]::GetFiles($src) | Split-Path -Leaf) -join ', ')"
+    Mark "結果 元フォルダ: $((Get-ChildItem -Recurse -File $src | ForEach-Object { $_.FullName.Substring($src.Length + 1) } | Where-Object { $_ -notlike '.*' }) -join ', ')"
     $trash = @(Get-ChildItem -Recurse -File "$src\.trash" -ErrorAction SilentlyContinue)
     Mark "結果 .trash: $(($trash | ForEach-Object { $_.Name -replace '^[0-9a-f]{32}_' }) -join ', ')"
 }

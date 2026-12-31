@@ -203,7 +203,7 @@ fn 書き込み待ちの間はDBのタグを正とする() {
     let e = Env::new();
     e.write("a.png", &image(1, &["海"], true));
     e.open();
-    e.sql("INSERT INTO pending_writes SELECT id FROM images RETURNING 'x'");
+    e.sql("INSERT INTO pending_writes (image_id) SELECT id FROM images RETURNING 'x'");
     // 印のあるファイルに別のタグが入っていても、まだ書いていない操作を失わない
     e.write("a.png", &image(2, &["山"], true));
     let (lib, r) = e.open();
@@ -304,13 +304,13 @@ fn 読めないフォルダの画像の記録は消さない() {
         set(0o755);
         panic!("root で実行すると、このテストは確かめられません");
     }
-    // 見えない画像と同じ名前の画像が増えても、名前は重ならない
     e.write("b.png", &image(3, &["川"], true));
     let result = Library::open(&e.path(""), &e.db(), Path::new("exiftool"));
     set(0o755);
     let (lib, r) = result.unwrap();
     assert_eq!((r.scan_errors, r.removed, r.images), (1, 0, 2));
-    assert_eq!(tagged(&lib, "川"), ["b (2).png"]);
+    // 別のタグなら、名前は重ならない
+    assert_eq!(tagged(&lib, "川"), ["b.png"]);
     assert_eq!(tagged(&e.open().0, "山"), ["b.png"]);
 }
 
@@ -324,13 +324,110 @@ fn 日本語と絵文字と結合文字を扱う() {
     assert_eq!(e.open().1.read, 0);
 }
 
+/// 版4の形に戻したDB。
+fn old_db(e: &Env) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(e.db()).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = 0;
+         CREATE TABLE old (
+             id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL UNIQUE,
+             size INTEGER NOT NULL, mtime INTEGER NOT NULL, image_date INTEGER, managed INTEGER NOT NULL,
+             format TEXT, width INTEGER, height INTEGER, body_len INTEGER, body_hash BLOB,
+             caseless TEXT NOT NULL DEFAULT '');
+         INSERT INTO old SELECT id, path, name, size, mtime, image_date, managed, format, width, height, body_len,
+             body_hash, name FROM images;
+         DROP TABLE images;
+         ALTER TABLE old RENAME TO images;
+         CREATE INDEX images_body ON images (format, width, height, body_len);
+         CREATE INDEX images_caseless ON images (caseless);
+         ALTER TABLE image_tags DROP COLUMN name;
+         ALTER TABLE pending_writes DROP COLUMN place;
+         PRAGMA user_version = 4",
+    )
+    .unwrap();
+    conn
+}
+
+/// 版4までは、表示名の番号を全体で付けていた。見えている名前と番号は、版5にしても変えない。
+#[test]
+fn 版4の表示名を引き継ぐ() {
+    let e = Env::new();
+    e.write("1/a.png", &image(1, &["海", "山"], true));
+    e.write("2/b.png", &image(2, &["海"], true));
+    e.write("3/c.png", &image(3, &[], true));
+    e.write("4/d.png", &image(4, &["海"], true));
+    drop(e.open());
+    let conn = old_db(&e);
+    conn.execute_batch(
+        "UPDATE images SET name = 'a (2).png' WHERE path = '1/a.png';
+         UPDATE images SET name = 'c (3).png' WHERE path = '3/c.png';
+         DELETE FROM images WHERE path = '4/d.png';
+         INSERT INTO pending_writes (image_id) VALUES (1);",
+    )
+    .unwrap();
+    drop(conn);
+    fs::remove_file(e.path("4/d.png")).unwrap();
+    for _ in 0..2 {
+        let (lib, r) = e.open();
+        assert_eq!((r.images, r.read, lib.waiting_writes()), (3, 0, 1));
+        assert_eq!(tagged(&lib, "海"), ["a (2).png", "b.png"]);
+        assert_eq!(tagged(&lib, "山"), ["a (2).png"]);
+        assert_eq!(untagged(&lib), ["c (3).png"]);
+    }
+    assert_eq!(
+        e.sql("SELECT name FROM images ORDER BY id"),
+        ["a.png", "b.png", "c (3).png"]
+    );
+    // 消した画像の番号を使い回さない
+    e.write("5/e.png", &image(5, &["川"], true));
+    let lib = e.open().0;
+    let index = lib.index();
+    let id = index.tag_folder(index.tag("川").unwrap()).unwrap().get("e.png");
+    assert_eq!(id, Some(5));
+}
+
+/// DB がなくても、画像だけからタグごとの名前を戻せる。
+#[test]
+fn タグごとの名前を画像から読む() {
+    let e = Env::new();
+    let names = |list: &[&str]| {
+        let items: String = list.iter().map(|n| format!("<rdf:li>{n}</rdf:li>")).collect();
+        format!("<rusttagfs:Names><rdf:Bag>{items}</rdf:Bag></rusttagfs:Names>")
+    };
+    let put = |file: &str, seed: u64, tags: &[&str], list: &[&str]| {
+        let packet = xmp(tags, true, &names(list));
+        e.write(file, &png(8 + seed as u32, 8, seed, 100, &[png_xmp(&packet, false)]));
+    };
+    put(
+        "a.png",
+        1,
+        &["Sea", "山"],
+        &["SEA/01.png", "ない/x.png", "山/x.jpg", "山", "山/.x.png"],
+    );
+    put("b.png", 2, &["Sea"], &["Sea/01.png"]);
+    put("sub/a.png", 3, &["山"], &[]);
+    let lib = e.open().0;
+    assert_eq!(tagged(&lib, "Sea"), ["01 (2).png", "01.png"]);
+    assert_eq!(tagged(&lib, "山"), ["a (2).png", "a.png"], "使えない名前は無視する");
+    drop(lib);
+    let (lib, r) = e.open();
+    assert_eq!(r.read, 0);
+    assert_eq!(tagged(&lib, "Sea"), ["01 (2).png", "01.png"]);
+    drop(lib);
+    // 元のファイル名を変えても、付けた名前は変わらない
+    fs::rename(e.path("a.png"), e.path("c.png")).unwrap();
+    let lib = e.open().0;
+    assert_eq!(tagged(&lib, "Sea"), ["01 (2).png", "01.png"]);
+    assert_eq!(tagged(&lib, "山"), ["a (2).png", "c.png"]);
+}
+
 #[test]
 fn 前の版のDBを引き継ぐ() {
     let e = Env::new();
     e.write("a.png", &image(1, &["海"], true));
     drop(e.open());
     // 版1には、似た画像の表がなかった
-    let conn = rusqlite::Connection::open(e.db()).unwrap();
+    let conn = old_db(&e);
     conn.execute_batch(
         "DROP TABLE overwritten; DROP TABLE compared; DROP TABLE looks; DROP TABLE decided; 
          DROP INDEX images_caseless; ALTER TABLE images DROP COLUMN caseless; PRAGMA user_version = 1",
@@ -348,7 +445,7 @@ fn 版3のDBに上書き前の記録を足す() {
     let e = Env::new();
     e.write("a.png", &image(1, &["海"], true));
     drop(e.open());
-    let conn = rusqlite::Connection::open(e.db()).unwrap();
+    let conn = old_db(&e);
     conn.execute_batch("DROP TABLE overwritten; PRAGMA user_version = 3")
         .unwrap();
     drop(conn);
@@ -364,7 +461,7 @@ fn 前の版のWindowsのDBも引き継ぐ() {
     let e = Env::new();
     e.write("a.png", &image(1, &["海"], true));
     drop(e.open());
-    let conn = rusqlite::Connection::open(e.db()).unwrap();
+    let conn = old_db(&e);
     let flags =
         rusqlite::functions::FunctionFlags::SQLITE_UTF8 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC;
     conn.create_scalar_function("fold", 1, flags, |c| Ok(c.get::<String>(0)?.to_uppercase()))
@@ -394,8 +491,10 @@ fn 大文字小文字だけが違う表示名() {
     e.write("2/b.png", &image(2, &["海"], true));
     drop(e.open());
     let conn = rusqlite::Connection::open(e.db()).unwrap();
-    conn.execute_batch("UPDATE images SET name = 'A.png', caseless = 'A.PNG' WHERE name = 'b.png'")
-        .unwrap();
+    conn.execute_batch(
+        "UPDATE image_tags SET name = 'A.png' WHERE image_id = (SELECT id FROM images WHERE name = 'b.png')",
+    )
+    .unwrap();
     drop(conn);
     let want = if cfg!(windows) {
         ["A (2).png", "a.png"]

@@ -15,12 +15,13 @@ use rayon::prelude::*;
 use tagfs_meta::{MetaError, Metadata, TEMP_PREFIX, check, read_metadata};
 use tracing::{debug, error, info, warn};
 
-use crate::index::{Image, ImageId};
+use crate::index::{ImageId, NEW, Names};
 use crate::library::{decide, pair_moves};
 use crate::ops::{Change, OpError};
 use crate::queue::{ImageLock, SETTLE, is_recent};
 use crate::scan::{Found, find, is_os_trash, real_path, scan_dir};
-use crate::{Library, Node, TRASH_DIR, WORK_DIR, names};
+use crate::tree::{self, Tree};
+use crate::{CONF_DIR, FolderId, Library, Node, TRASH_DIR, WORK_DIR};
 
 type Result<T> = std::result::Result<T, OpError>;
 
@@ -37,6 +38,8 @@ const CHUNK: usize = 100;
 enum Message {
     /// 見直す場所（元フォルダからの相対パス）。空のパスは全体
     Look(Vec<PathBuf>),
+    /// `tree.toml` が変わったかもしれない
+    Tree,
     Stop,
 }
 
@@ -52,6 +55,13 @@ impl Watcher {
         let (send, receive) = channel();
         let (events, root) = (send.clone(), library.root().to_owned());
         let handler = move |event: notify::Result<notify::Event>| {
+            let conf = |p: &PathBuf| p.strip_prefix(&root).is_ok_and(|p| p.starts_with(CONF_DIR));
+            if let Ok(e) = &event
+                && !matches!(e.kind, EventKind::Access(_))
+                && (e.need_rescan() || e.paths.iter().any(conf))
+            {
+                let _ = events.send(Message::Tree);
+            }
             let places = match event {
                 Ok(e) if e.need_rescan() => {
                     warn!("元フォルダの変更の通知があふれたため、全体を見直します");
@@ -81,6 +91,7 @@ impl Watcher {
             library: library.clone(),
             due: HashMap::new(),
             missing: HashMap::new(),
+            tree: Some(Instant::now()),
         };
         let thread = std::thread::spawn(move || watch.run(&receive));
         Ok(Self {
@@ -102,7 +113,7 @@ impl Watcher {
 fn place(root: &Path, path: &Path) -> Option<PathBuf> {
     let path = path.strip_prefix(root).ok()?;
     let first = path.iter().next();
-    let own = first.is_some_and(|n| n == TRASH_DIR || n == WORK_DIR) || path.iter().any(is_os_trash);
+    let own = first.is_some_and(|n| n == TRASH_DIR || n == WORK_DIR || n == CONF_DIR) || path.iter().any(is_os_trash);
     let temporary = path
         .file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with(TEMP_PREFIX));
@@ -115,6 +126,8 @@ struct Watch {
     due: HashMap<PathBuf, Instant>,
     /// 見つからなくなった画像と、記録を消す時刻
     missing: HashMap<ImageId, Instant>,
+    /// `tree.toml` を読み直す時刻
+    tree: Option<Instant>,
 }
 
 /// 読み終えた画像。
@@ -126,7 +139,7 @@ struct Read {
 impl Watch {
     fn run(mut self, receive: &Receiver<Message>) {
         loop {
-            let next = self.due.values().chain(self.missing.values()).min();
+            let next = self.due.values().chain(self.missing.values()).chain(&self.tree).min();
             let first = match next {
                 Some(at) => receive.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => receive.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -139,10 +152,15 @@ impl Watch {
             for m in first.into_iter().chain(receive.try_iter()) {
                 match m {
                     Message::Look(places) => places.into_iter().for_each(|p| self.look(p, QUIET)),
+                    Message::Tree => self.tree = Some(Instant::now() + QUIET),
                     Message::Stop => return,
                 }
             }
             let now = Instant::now();
+            if self.tree.is_some_and(|at| at <= now) {
+                self.tree = None;
+                self.library.reload_tree();
+            }
             let places: HashSet<_> = self.due.extract_if(|_, at| *at <= now).map(|(p, _)| p).collect();
             if !places.is_empty() {
                 self.compare(places);
@@ -374,13 +392,15 @@ impl Library {
             } else {
                 Some((&old, tx.was_managed(id)?))
             };
-            let (record, restore) = decide(r.found, old.name.to_string(), known, waiting, r.meta, |tag| {
+            let (mut record, restore) = decide(r.found, known, waiting, r.meta, |tag| {
                 let (id, new) = tx.tag(tag)?;
                 if new {
                     tags.push((id, tag.as_str().to_owned(), tag.key()));
                 }
                 Ok(id)
             })?;
+            // この回で新しくできたタグのフォルダには、まだ何もないので、重なることもない
+            Names::new(&self.index()).settle(id, &mut record.image, Some(&old));
             tx.put(Some(id), &record)?;
             if restore {
                 tx.queue_write(id)?;
@@ -421,6 +441,8 @@ impl Library {
             };
             let mut tags = Vec::new();
             let tx = db.transaction()?;
+            let index = self.index();
+            let mut names = Names::new(&index);
             for r in read {
                 if known.contains(&r.found.path) {
                     continue;
@@ -431,17 +453,16 @@ impl Library {
                 }
                 // 起動時に確かめられず、見せていなかった画像かもしれない
                 let hidden = tx.image_at(&r.found.path)?;
-                let name = match &hidden {
-                    Some((_, i, _)) => i.name.to_string(),
-                    None => {
-                        let file = r.found.path.file_name().unwrap_or_default().to_string_lossy();
-                        unused_name(&tx, &HashMap::new(), &file)?
-                    }
-                };
                 if let Some((id, i, waiting)) = &hidden
                     && (i.size, i.mtime) == (r.found.size, r.found.mtime)
                 {
-                    added.push((*id, i.clone(), *waiting));
+                    let mut image = i.clone();
+                    names.settle(*id, &mut image, None);
+                    if image != *i {
+                        tx.change(*id, &image, false)?;
+                    }
+                    names.change(*id, None, Some(&image));
+                    added.push((*id, image, *waiting));
                     continue;
                 }
                 let waiting = hidden.as_ref().is_some_and(|(_, _, w)| *w);
@@ -449,20 +470,24 @@ impl Library {
                     Some((id, i, _)) => Some((i, tx.was_managed(*id)?)),
                     None => None,
                 };
-                let (record, restore) = decide(r.found, name, old, waiting, r.meta, |tag| {
+                let (mut record, restore) = decide(r.found, old, waiting, r.meta, |tag| {
                     let (id, new) = tx.tag(tag)?;
                     if new {
                         tags.push((id, tag.as_str().to_owned(), tag.key()));
                     }
                     Ok(id)
                 })?;
+                names.settle(NEW, &mut record.image, hidden.as_ref().map(|(_, i, _)| i));
                 let id = tx.put(hidden.as_ref().map(|(id, ..)| *id), &record)?;
+                names.change(id, None, Some(&record.image));
                 if restore {
                     tx.queue_write(id)?;
                 }
                 added.push((id, record.image, restore || waiting));
             }
             tx.commit()?;
+            drop(names);
+            drop(index);
             self.add_tags(tags);
             let mut index = self.index_mut();
             for (id, image, write) in &added {
@@ -503,10 +528,10 @@ impl Library {
         }
         let mut changes = Vec::new();
         let tx = db.transaction()?;
-        // まだDBに書いていない、この回での名前の変化。使われるようになったら真、空いたら偽
-        let mut names: HashMap<String, bool> = HashMap::new();
+        let index = self.index();
+        let mut names = Names::new(&index);
         for (id, to) in moves {
-            let Some(old) = self.index().image(id).cloned() else {
+            let Some(old) = index.image(id).cloned() else {
                 continue;
             };
             let same = (old.size, old.mtime) == (to.size, to.mtime);
@@ -516,27 +541,13 @@ impl Library {
             if tx.image_at(&to.path)?.is_some() {
                 continue;
             }
-            let file = to.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            // フォルダだけが変わったなら、付いていた番号もそのままにする
-            let keep = old.path.file_name().is_some_and(|n| *n == *file) || *old.name == *file;
-            // 大文字小文字だけの変更なら、自分の名前とは重ならない
-            let same_name = names::fold(&old.name) == names::fold(&file);
-            let name = if keep {
-                old.name.clone()
-            } else if same_name {
-                file.into()
-            } else {
-                unused_name(&tx, &names, &file)?.into()
-            };
-            names.insert(names::fold(&old.name).into_owned(), false);
-            names.insert(names::fold(&name).into_owned(), true);
-            let new = Image {
-                path: to.path.clone(),
-                name,
-                ..old.clone()
-            };
+            let mut new = old.moved_to(&to.path);
+            names.settle(id, &mut new, None);
+            names.change(id, Some(&old), Some(&new));
             changes.push(Change { id, old, new });
         }
+        drop(names);
+        drop(index);
         drop(tx);
         for c in &changes {
             info!(target: "operation", "外部で移動されました: {} → {}", c.old.path.display(), c.new.path.display());
@@ -592,7 +603,7 @@ impl Library {
             info!(target: "operation", "外部で消されました: {}", image.path.display());
             for f in image.folders() {
                 if let Some(l) = self.listener() {
-                    l.changed_name(f, &image.name);
+                    l.changed_name(Node::Folder(f), image.name_in(f));
                 }
                 folders.insert(f);
             }
@@ -601,6 +612,47 @@ impl Library {
             l.refresh(&folders.into_iter().map(Node::Folder).collect::<Vec<_>>());
         }
         Ok(Removed::Done(back))
+    }
+
+    /// `tree.toml` を読み直し、変わっていれば見せ方を変える。書き間違いがあれば、前のものを使い続ける。
+    pub fn reload_tree(&self) {
+        // タグの改名で書き換えている途中のものを読まない
+        let db = self.db();
+        let before = self.index().tree.clone();
+        let new = match Tree::read(self.root(), &before) {
+            Ok(t) => t,
+            Err(e) => {
+                let file = tree::file(self.root());
+                return error!("{} に間違いがあるため、前の内容を使います: {e}", file.display());
+            }
+        };
+        if !new.differs(&before) {
+            return;
+        }
+        let nodes = |t: &Tree| -> HashSet<Node> {
+            let places = t.places.keys().map(|p| Node::Folder(FolderId::Place(*p)));
+            places.chain([Node::Root]).collect()
+        };
+        let mut folders = nodes(&before);
+        folders.extend(nodes(&new));
+        let list = |f: &HashSet<Node>| -> HashMap<Node, HashSet<(std::sync::Arc<str>, Node)>> {
+            let index = self.index();
+            let list = |n: &Node| Some((*n, index.list(*n)?.into_iter().map(|e| (e.name, e.node)).collect()));
+            f.iter().filter_map(list).collect()
+        };
+        let old = list(&folders);
+        self.index_mut().set_tree(new);
+        let now = list(&folders);
+        drop(db);
+        info!("フォルダツリーを読み直しました（{} フォルダ）", folders.len() - 1);
+        let Some(l) = self.listener() else { return };
+        for (folder, entries) in &old {
+            let now = now.get(folder);
+            for (name, _) in entries.iter().filter(|e| now.is_none_or(|n| !n.contains(*e))) {
+                l.changed_name(*folder, name);
+            }
+        }
+        l.refresh(&folders.into_iter().collect::<Vec<_>>());
     }
 
     fn add_tags(&self, tags: Vec<(i64, String, String)>) {
@@ -622,18 +674,6 @@ impl Library {
 fn is_gone(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     matches!(e.kind(), NotFound | NotADirectory)
-}
-
-/// 使われていない表示名。`changed` は、まだDBに書いていない変化（鍵は `names::fold`、使われていれば真）。
-fn unused_name(tx: &crate::db::Tx, changed: &HashMap<String, bool>, name: &str) -> crate::Result<String> {
-    let used = |n: &str| match changed.get(&*names::fold(n)) {
-        Some(used) => Ok(*used),
-        None => tx.has_name(n),
-    };
-    if !used(name)? {
-        return Ok(name.to_owned());
-    }
-    Ok(names::unique(name, |n| used(n).unwrap_or(true)))
 }
 
 #[cfg(test)]
@@ -664,6 +704,7 @@ mod tests {
                 library: library.clone(),
                 due: HashMap::new(),
                 missing: HashMap::new(),
+                tree: None,
             };
             std::fs::create_dir(src.join("new")).unwrap();
             std::fs::rename(src.join("old/a.png"), src.join("new/a.png")).unwrap();

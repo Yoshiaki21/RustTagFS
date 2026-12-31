@@ -58,7 +58,7 @@ fn 外部での追加と削除() {
     // 新しいサブフォルダの中と、同じ名前
     e.write("x/y/a.png", &image(11, &["新"], true));
     e.write("x/y/メモ.txt", b"x");
-    shows(&e, "タグあり/新", &["a (2).png", "n.png"]);
+    shows(&e, "タグあり/新", &["a.png", "n.png"]);
     fs::remove_dir_all(e.src("x")).unwrap();
     fs::remove_file(e.src("free.png")).unwrap();
     shows(&e, "タグあり/新", &["n.png"]);
@@ -263,7 +263,7 @@ fn 自分の書き込みを外部の変更と間違えない() {
     fs::write(e.mnt("タグあり/C/x1.png"), image(200, &[], false)).unwrap();
     fs::rename(e.mnt("タグあり/C"), e.mnt("タグあり/D")).unwrap();
     fs::remove_dir(e.mnt("タグあり/D")).unwrap();
-    fs::remove_file(e.mnt("タグなし/x0.png")).unwrap();
+    fs::remove_file(e.mnt("タグなし/0.png")).unwrap();
     // 印になる変更を最後に行い、それが反映されるまでに、前の通知もすべて処理される
     let after = Instant::now() + Duration::from_secs(3);
     until("消えたとみなす時間が過ぎる", || Instant::now() > after);
@@ -414,10 +414,9 @@ fn 開いているフォルダに知らせる() {
     // タグを書くと大きさが変わる
     fs::rename(e.mnt("タグあり/B/b.png"), e.mnt("タグあり/新しい/b.png")).unwrap();
     wait('=', "タグあり/A/b.png");
-    // 既にある画像と分かると、書いた名前は消えて、元の名前で現れる
+    // 既にある画像でも、新しく付いたタグでは書いた名前で現れる
     fs::write(e.mnt("タグあり/B/copy.png"), image(1, &[], false)).unwrap();
     wait('+', "タグあり/B/copy.png");
-    wait('+', "タグあり/B/a.png");
     drop(watcher);
     e.stop("");
 }

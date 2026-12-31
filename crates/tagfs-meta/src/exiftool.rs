@@ -79,6 +79,8 @@ impl ExifTool {
             "-XMP-dc:Subject=".into(),
         ];
         args.extend(update.subjects.iter().map(|s| format!("-XMP-dc:Subject={s}")));
+        args.push("-XMP-rusttagfs:Names=".into());
+        args.extend(update.names.iter().map(|s| format!("-XMP-rusttagfs:Names={s}")));
         args.push("-XMP-rusttagfs:Managed=1".into());
         args.push(format!("-XMP-rusttagfs:ImageDate={}", date_text(update.image_date)));
         args.extend(["-o".into(), text(to)?, text(from)?]);

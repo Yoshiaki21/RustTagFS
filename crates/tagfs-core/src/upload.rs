@@ -6,7 +6,7 @@
 //! ロックは「`Upload::io` → `importing` → 画像ごとのロック → DB → 索引」の順に取る。
 //! `table` と `Upload::state` はこの順で、短い間だけ取る。持っている間にほかを取ってよいのは索引だけ。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,8 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::db::Record;
-use crate::index::{Image, ImageId};
+use crate::index::{Image, ImageId, Names, file_name};
+use crate::library::is_label;
 use crate::ops::{Change, OpError, Result};
 use crate::scan::{mtime_nanos, now_nanos};
 use crate::{Attr, Entry, FolderId, Library, Node, OVERWRITTEN_DIR, WORK_DIR, is_target, names};
@@ -370,7 +371,10 @@ impl Library {
 
     /// フォルダの中から名前で探す。書き込み中のファイルも含む。
     pub fn lookup(&self, parent: Node, name: &str) -> Option<Node> {
-        let found = self.index().lookup(parent, name);
+        let (found, parent) = {
+            let index = self.index();
+            (index.lookup(parent, name), index.plain(parent))
+        };
         let Node::Folder(folder) = parent else { return found };
         if found.is_some() {
             return found;
@@ -401,9 +405,10 @@ impl Library {
 
     /// 名前順の一覧。書き込み中のファイルは最後に付ける。
     pub fn list(&self, node: Node) -> Option<Vec<Entry>> {
+        let place = self.index().plain(node);
         let uploads: Vec<(String, u64)> = {
             let t = lock(&self.uploads.table);
-            let here = |f: &FolderId| Node::Folder(*f) == node;
+            let here = |f: &FolderId| Node::Folder(*f) == place;
             let live = |id: &u64| {
                 let u = t.by_id.get(id)?;
                 let s = u.state();
@@ -430,6 +435,7 @@ impl Library {
 
     /// 大きさがこれから変わりうるので、カーネルに属性を覚えさせてはいけないもの。`attr` より先に調べること。
     pub fn is_volatile(&self, node: Node) -> bool {
+        let node = self.index().plain(node);
         match node {
             Node::Upload(_) => true,
             Node::Image(folder, id) => {
@@ -443,6 +449,10 @@ impl Library {
     }
 
     pub fn attr(&self, node: Node) -> Option<Attr> {
+        let node = match node {
+            Node::Image(..) => self.index().plain(node),
+            _ => node,
+        };
         match node {
             Node::Upload(id) => {
                 let u = self.upload_by(id)?;
@@ -467,20 +477,23 @@ impl Library {
 
     /// 書き込み用の新しいファイルを作って開く。
     pub fn create_file(self: &Arc<Self>, parent: Node, name: &str, process: u32) -> Result<(Node, OpenFile)> {
-        let Node::Folder(folder) = parent else {
-            return Err(OpError::Denied);
-        };
         if !(is_target(name) || names::is_temporary(name)) || name.contains('/') {
             return Err(OpError::Denied);
         }
+        // 複数のタグのフォルダには画像を増やせないが、上書き保存のための仮のファイルは受け入れる
+        let folder = match parent {
+            Node::Folder(f) if !is_target(name) && self.is_union(f) => f,
+            _ => self.target(parent)?,
+        };
         self.create(folder, name, process, false)
     }
 
     /// 閉じたら捨てるファイルを作って開く。画像ではない名前でもよい。
     /// IrfanView の保存画面が、保存できる場所かを試すために作る。
     pub fn create_scratch(self: &Arc<Self>, parent: Node, name: &str, process: u32) -> Result<(Node, OpenFile)> {
-        let Node::Folder(folder) = parent else {
-            return Err(OpError::Denied);
+        let folder = match parent {
+            Node::Folder(f) if self.is_union(f) => f,
+            _ => self.target(parent)?,
         };
         self.create(folder, name, process, true)
     }
@@ -579,7 +592,7 @@ impl Library {
                 }
                 let name = u.state().name.clone();
                 let (folder, id, image) = self.image_at(self.resolve(node))?;
-                if names::fold(&image.name) != names::fold(&name) {
+                if names::fold(image.name_in(folder)) != names::fold(&name) {
                     // 番号が付いたか、既にあった画像にまとめた直後。同じ名前の別の画像として受け取る
                     let _lock = self.queue.lock(id);
                     let from = self.root().join(&image.path);
@@ -596,7 +609,7 @@ impl Library {
         }
         let _lock = self.queue.lock(id);
         let from = self.root().join(&image.path);
-        self.receive(folder, &image.name, Some(id), process, |to| copy(&from, to))
+        self.receive(folder, image.name_in(folder), Some(id), process, |to| copy(&from, to))
     }
 
     /// 開いていない画像の大きさを変える（`truncate`）。
@@ -635,6 +648,8 @@ impl Library {
             image,
             upload: Mutex::new(upload),
         };
+        // 書き込みを受けるときも、元になるタグのフォルダのものとして扱う
+        let node = self.index().plain(node);
         let (folder, id) = match node {
             Node::Upload(n) => {
                 let u = self.upload_by(n).ok_or(OpError::NotFound)?;
@@ -688,6 +703,7 @@ impl Library {
 
     /// 日時を受け取り中のファイルに設定する。確定した画像の番号を返したら、呼び出し側が設定すること。
     pub(crate) fn set_upload_time(&self, node: Node, time: i64) -> Option<Node> {
+        let node = self.index().plain(node);
         let u = match node {
             Node::Upload(id) => self.upload_by(id),
             Node::Image(folder, id) => self.overwriting(folder, id),
@@ -831,7 +847,7 @@ impl Library {
         }
         drop(t);
         if let Some(l) = self.listener() {
-            l.changed_name(folder, &name);
+            l.changed_name(Node::Folder(folder), &name);
             // 書いた名前と違う名前で現れることがある
             l.refresh(&[Node::Folder(folder)]);
         }
@@ -847,7 +863,7 @@ impl Library {
         let len = fs::metadata(&u.path)?.len();
         // 仮想フォルダの画像を、最初から最後まで写したもの
         if let Some((id, _)) = copied.filter(|(_, n)| *n == len)
-            && self.retag(id, folder, true)?
+            && self.retag(id, folder, name, true)?
         {
             self.discard_same(u);
             return Ok((id, false));
@@ -855,7 +871,7 @@ impl Library {
         let meta = read_metadata(&u.path)?;
         let (same, hash) = self.duplicate(&u.path, &meta.info)?;
         if let Some(id) = same
-            && self.retag(id, folder, self.was_read(process, id, since))?
+            && self.retag(id, folder, name, self.was_read(process, id, since))?
         {
             info!(target: "duplicate", "{name} は既にある画像と同じなので、1枚にまとめました");
             self.discard_same(u);
@@ -872,25 +888,35 @@ impl Library {
                 vec![]
             }
             FolderId::Untagged => vec![],
+            // 仮のファイルしか作らせないので、ここへは来ない
+            FolderId::Place(_) => return Err(OpError::Denied),
         };
-        let mut name = name.to_owned();
-        if db.has_name(&name)? {
-            let used = |n: &str| self.index().image_named(n).is_some() || db.has_name(n).unwrap_or(true);
-            name = names::unique(&name, used);
-        }
-        // 大文字小文字だけが違うファイルを並べない。同じ元フォルダを Windows で使うと、片方を開けないため
-        let real = names::unique(&name, |n| {
-            self.root().join(n).symlink_metadata().is_ok() || db.has_similar_name(n).unwrap_or(false)
-        });
-        let image = Image {
-            path: real.into(),
-            name: name.into(),
+        let folder = tags.first().map_or(FolderId::Untagged, |t| FolderId::Tag(*t));
+        // 初めて付いたタグのフォルダへ分ける。一か所に画像があふれないようにするため
+        let tag = {
+            let index = self.index();
+            let sorted = tags.first().filter(|t| index.is_sorted(**t));
+            sorted.and_then(|t| index.tag_name(*t)).cloned()
+        };
+        let dir = tag
+            .map_or(Ok(PathBuf::new()), |t| self.tag_dir(&t))
+            .unwrap_or_else(|e| {
+                warn!("{name}: タグのフォルダを作れないため、元フォルダの直下に置きます: {e}");
+                PathBuf::new()
+            });
+        let path = self.free_path(&db, &dir, name);
+        let mut image = Image {
+            name: file_name(&path).into(),
+            path,
             size: found.len(),
             mtime,
             image_date: Some(time.unwrap_or(mtime)),
             tags,
+            names: BTreeMap::new(),
             has_other_tags: false,
         };
+        image.set_name(folder, name.into());
+        Names::new(&self.index()).settle(crate::index::NEW, &mut image, None);
         let to = self.root().join(&image.path);
         place(&u.path, &to)?;
         let record = Record {
@@ -946,22 +972,14 @@ impl Library {
         if let Err(e) = carry_texts(&path, &u.path) {
             warn!("{}: 前の画像のテキストを引き継げません: {e}", image.name);
         }
-        let (subjects, backup) = {
+        let (labels, backup) = {
             let db = self.db();
-            let index = self.index();
-            let names = image
-                .tags
-                .iter()
-                .filter_map(|t| index.tag_name(*t))
-                .map(|n| n.to_string());
-            let mut subjects: Vec<String> = names.collect();
-            drop(index);
-            subjects.extend(db.other_tags(id)?);
-            (subjects, db.xmp(id)?)
+            (self.labels(&db, id, &image)?, db.xmp(id)?)
         };
         let old = read_metadata(&path).ok().and_then(|m| m.xmp).or(backup);
         let update = TagUpdate {
-            subjects: &subjects,
+            subjects: &labels.subjects,
+            names: &labels.names,
             image_date: time.unwrap_or(image.shown_time()),
             backup: old.as_deref(),
             always_restore: true,
@@ -1026,7 +1044,8 @@ impl Library {
     }
 
     /// 既にある画像のタグを、コピー先に合わせて変える。画像がもうなければ偽。
-    fn retag(&self, id: ImageId, folder: FolderId, clear: bool) -> Result<bool> {
+    /// 新しく付いたタグでは、書かれた名前で見せる。
+    fn retag(&self, id: ImageId, folder: FolderId, name: &str, clear: bool) -> Result<bool> {
         let mut db = self.db();
         let Some(old) = self.index().image(id).cloned() else {
             return Ok(false);
@@ -1036,11 +1055,16 @@ impl Library {
         }
         let mut new = old.clone();
         match folder {
-            FolderId::Tag(t) if self.index().tag_name(t).is_some() && !new.tags.contains(&t) => new.tags.push(t),
-            FolderId::Untagged if clear => new.tags.clear(),
+            FolderId::Tag(t) if self.index().tag_name(t).is_some() && !new.tags.contains(&t) => {
+                let file = old.file_name();
+                let name = if is_label(name, &file) { name } else { &file };
+                new.add_tag(t, name.into());
+            }
+            FolderId::Untagged if clear => old.tags.iter().for_each(|t| new.drop_tag(*t)),
             _ => {}
         }
         if new.tags != old.tags {
+            Names::new(&self.index()).settle(id, &mut new, Some(&old));
             new.image_date = Some(old.shown_time());
             self.apply(&mut db, vec![Change { id, old, new }], |_| Ok(()))?;
         }
@@ -1148,20 +1172,18 @@ impl Library {
     }
 
     /// 書き込み中のファイルの移動・改名。もう確定していれば偽を返す。
-    pub(crate) fn rename_upload(&self, id: u64, to: Node, new: &str) -> Result<bool> {
+    pub(crate) fn rename_upload(&self, id: u64, place: Node, new: &str) -> Result<bool> {
         let u = self.upload_by(id).ok_or(OpError::NotFound)?;
         let mut io = u.write_io();
         if io.closed {
             return Ok(false);
         }
-        let Node::Folder(target) = to else {
-            return Err(OpError::Denied);
-        };
         if !(is_target(new) || names::is_temporary(new)) || new.contains('/') {
             return Err(OpError::Denied);
         }
         let empty = is_empty(&io);
-        let over = match self.lookup(to, new) {
+        let found = self.lookup(place, new);
+        let over = match found {
             // 空のファイルで画像を置き換えない
             Some(Node::Image(..)) if empty => return Err(OpError::Exists),
             Some(Node::Image(_, id)) => Some(id),
@@ -1171,6 +1193,12 @@ impl Library {
                 None
             }
             _ => None,
+        };
+        // 複数のタグのフォルダでは、そこに見えている画像の上書きと、仮の名前への改名だけを受け付ける
+        let target = match (place, found) {
+            (Node::Folder(f), Some(image @ Node::Image(..))) if self.is_union(f) => self.image_at(image)?.0,
+            (Node::Folder(f), _) if !is_target(new) && self.is_union(f) => f,
+            _ => self.target(place)?,
         };
         let was_temporary = names::is_temporary(&u.state().name);
         let before = self.relabel(&u, target, new.to_owned(), over);
@@ -1189,7 +1217,8 @@ impl Library {
             return Err(e);
         }
         if let Some(l) = self.listener() {
-            l.changed_name(target, new);
+            l.changed_name(place, new);
+            l.changed_name(Node::Folder(target), new);
         }
         Ok(true)
     }

@@ -238,7 +238,9 @@ fn 重複と入れ子と同名を含むフォルダを移行する() {
     {
         let mut e = m.env;
         e.mount();
-        assert_eq!(names(&e.mnt("タグあり/海")), ["a.png", "b (2).jpg"]);
+        assert_eq!(names(&e.mnt("タグあり/海")), ["a.png", "b.jpg"], "今の名前のまま見せる");
+        assert_eq!(names(&e.mnt("タグあり/山")), ["B.JPG", "切れ.jpg", "印.jpg"]);
+        assert_eq!(read_metadata(&e.src("b (2).jpg")).unwrap().names, ["海/b.jpg"]);
         assert_eq!(names(&e.mnt("タグなし")), ["直下.jxl"]);
         e.stop("-TERM");
     }

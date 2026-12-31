@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tagfs_meta::{Format, TEMP_PREFIX};
 use tracing::{info, warn};
 
-use crate::{Result, TRASH_DIR, WORK_DIR, is_source, names};
+use crate::{CONF_DIR, Result, TRASH_DIR, WORK_DIR, is_source, names};
 
 /// 見つかった画像ファイル。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,7 +189,9 @@ fn walk<'s>(
         let path = dir.join(&name);
         // シンボリックリンクはたどらない（輪になったり、元フォルダの外へ出たりするため）
         if kind.is_dir() {
-            if dir.as_os_str().is_empty() && (name == TRASH_DIR || name == WORK_DIR) || is_os_trash(&name) {
+            if dir.as_os_str().is_empty() && (name == TRASH_DIR || name == WORK_DIR || name == CONF_DIR)
+                || is_os_trash(&name)
+            {
                 continue;
             }
             if is_source(&root.join(&path)) {

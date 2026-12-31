@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::*;
-use tagfs_core::{Attr, Entry, FolderId, Library, Listener, Node, OpError, OpenFile};
+use tagfs_core::{Attr, Entry, Library, Listener, Node, OpError, OpenFile};
 use tracing::{debug, error, warn};
 
 use crate::ino::{decode, encode};
@@ -80,6 +80,10 @@ impl TagFs {
         }
     }
 
+    fn parent(&self, node: Node) -> Node {
+        self.library.index().parent(node)
+    }
+
     fn attr(&self, node: Node) -> Option<(FileAttr, Duration)> {
         // 属性より先に調べる。後だと、その間に書き終わって古い大きさを覚えさせてしまう
         let ttl = if self.library.is_volatile(node) {
@@ -88,7 +92,13 @@ impl TagFs {
             TTL
         };
         let (kind, perm, nlink, size, time) = match self.library.attr(node)? {
-            Attr::Folder { changed } => (FileType::Directory, 0o755, 2, 0, changed.unwrap_or(self.started)),
+            Attr::Folder { changed } => {
+                // Dolphin は、フォルダを消す前に中の画像を1枚ずつ消すので、最後に断ってもタグが外れてしまう。
+                // 親を読み取り専用にしておけば、消し始めない
+                let fixed = self.library.index().is_fixed(node);
+                let perm = if fixed { 0o555 } else { 0o755 };
+                (FileType::Directory, perm, 2, 0, changed.unwrap_or(self.started))
+            }
             Attr::Image { size, mtime } => (FileType::RegularFile, 0o644, 1, size, system_time(mtime)),
         };
         let attr = FileAttr {
@@ -183,8 +193,8 @@ impl Listener for Kernel {
         }
     }
 
-    fn changed_name(&self, folder: FolderId, name: &str) {
-        if let Some(parent) = encode(Node::Folder(folder)) {
+    fn changed_name(&self, folder: Node, name: &str) {
+        if let Some(parent) = encode(folder) {
             let names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = names.send((parent, name.to_owned()));
         }
@@ -521,7 +531,7 @@ impl Filesystem for TagFs {
         let (Some(list), Some(node)) = (self.folders.get(fh), decode(ino)) else {
             return reply.error(Errno::EBADF);
         };
-        for (at, name, node) in entries(&list, node, offset) {
+        for (at, name, node) in entries(&list, node, self.parent(node), offset) {
             let Some(ino) = encode(node) else { continue };
             let kind = if matches!(node, Node::Image(..) | Node::Upload(_)) {
                 FileType::RegularFile
@@ -540,7 +550,7 @@ impl Filesystem for TagFs {
             return reply.error(Errno::EBADF);
         };
         // `.` と `..` も返す。ないと、Dolphin が空のフォルダに貼り付けられなくなる
-        for (at, name, node) in entries(&list, node, offset) {
+        for (at, name, node) in entries(&list, node, self.parent(node), offset) {
             // 一覧を作った後になくなった画像は飛ばす
             let Some((attr, ttl)) = self.attr(node) else { continue };
             let entry_ttl = if matches!(node, Node::Upload(_)) { &SHORT } else { &TTL };
@@ -586,8 +596,8 @@ impl Filesystem for TagFs {
 }
 
 /// `offset` より後ろの項目を、次に読む位置を付けて返す。
-fn entries(list: &[Entry], node: Node, offset: u64) -> impl Iterator<Item = (u64, &str, Node)> {
-    let dots = [(".", node), ("..", node.parent())];
+fn entries(list: &[Entry], node: Node, parent: Node, offset: u64) -> impl Iterator<Item = (u64, &str, Node)> {
+    let dots = [(".", node), ("..", parent)];
     let skip = usize::try_from(offset).unwrap_or(usize::MAX);
     dots.into_iter()
         .chain(list.iter().map(|e| (&*e.name, e.node)))

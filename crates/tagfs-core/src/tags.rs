@@ -42,11 +42,7 @@ impl TagName {
             return Err(TagError::TooLong);
         }
         let key = fold(&name);
-        let port = |p| {
-            key.strip_prefix(p)
-                .is_some_and(|n: &str| matches!(n.as_bytes(), [b'1'..=b'9']))
-        };
-        if RESERVED.contains(&key.as_str()) || port("com") || port("lpt") {
+        if RESERVED.contains(&key.as_str()) || is_device(&key) {
             return Err(TagError::Reserved);
         }
         Ok(Self(name))
@@ -65,6 +61,44 @@ impl TagName {
 impl fmt::Display for TagName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// Windows の装置の名前か。`key` は小文字にしたもの。
+fn is_device(key: &str) -> bool {
+    let port = |p| {
+        key.strip_prefix(p)
+            .is_some_and(|n: &str| matches!(n.as_bytes(), [b'1'..=b'9']))
+    };
+    matches!(key, "con" | "prn" | "aux" | "nul") || port("com") || port("lpt")
+}
+
+/// どちらの OS でもフォルダ名に使えるかを確かめる。
+pub(crate) fn check_folder(name: &str) -> Result<(), String> {
+    let key = fold(name);
+    let device = is_device(key.split('.').next().unwrap_or_default());
+    if name.is_empty() {
+        Err("名前が空です".into())
+    } else if name.contains(|c: char| FORBIDDEN.contains(&c) || c.is_control()) {
+        Err("\\ / : * ? \" < > | と制御文字は使えません".into())
+    } else if name.starts_with(['.', ' ']) || name.ends_with(['.', ' ']) {
+        Err("ドットか空白で始まる名前と、終わる名前は使えません".into())
+    } else if device || crate::scan::is_os_trash(name.as_ref()) {
+        Err("OS で使われている名前です".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// タグの画像を置くフォルダの名前。フォルダ名にできなければ、置き換える。
+pub(crate) fn folder_name(tag: &str) -> String {
+    if check_folder(tag).is_ok() {
+        return tag.to_owned();
+    }
+    let name = format!("{}_", tag.trim_end_matches(['.', ' ']));
+    match check_folder(&name) {
+        Ok(()) => name,
+        Err(_) => format!("_{name}"),
     }
 }
 
@@ -90,6 +124,20 @@ pub(crate) fn split(subjects: &[String]) -> (Vec<TagName>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 保存先のフォルダ名() {
+        for (tag, want) in [
+            ("海", "海"),
+            ("R&D", "R&D"),
+            ("終わり..", "終わり_"),
+            ("$Recycle.Bin", "$Recycle.Bin_"),
+            ("con.a", "_con.a_"),
+        ] {
+            assert_eq!(folder_name(tag), want);
+            assert!(check_folder(&folder_name(tag)).is_ok());
+        }
+    }
 
     #[test]
     fn 使えるタグ() {

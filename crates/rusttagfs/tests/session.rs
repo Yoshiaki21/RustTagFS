@@ -86,7 +86,7 @@ fn 残りのタグを書いてから止める() {
     // 戻ったときには終わっている
     assert!(!e.at.exists());
     for i in 0..40 {
-        assert_eq!(subjects(&e.src(&format!("{i}.png"))), ["B"]);
+        assert_eq!(subjects(&e.src(&format!("B/{i}.png"))), ["B"]);
     }
     finished(&mut e);
     e.mount();
@@ -113,7 +113,7 @@ fn 書き込み中のファイルを待つ() {
     drop(f);
     assert!(child.wait().unwrap().success());
     finished(&mut e);
-    assert_eq!(subjects(&e.src("b.png")), ["A"]);
+    assert_eq!(subjects(&e.src("A/b.png")), ["A"]);
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn 画面を出さずに動かす() {
     let out = unmount(&e);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(!e.at.exists());
-    assert_eq!(subjects(&e.src("free.png")), ["A"]);
+    assert_eq!(subjects(&e.src("A/free.png")), ["A"]);
 }
 
 /// ログオフとシャットダウンでは、Windows が各プロセスのウィンドウに知らせる。
@@ -242,5 +242,5 @@ fn ログオフの合図で終わる() {
         PostMessageW(window, WM_ENDSESSION, WPARAM(1), LPARAM(0)).unwrap();
     }
     finished(&mut e);
-    assert_eq!(subjects(&e.src("free.png")), ["A"]);
+    assert_eq!(subjects(&e.src("A/free.png")), ["A"]);
 }

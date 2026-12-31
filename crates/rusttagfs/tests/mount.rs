@@ -25,11 +25,11 @@ fn 一覧と中身と属性() {
     assert_eq!(names(&e.mnt("")), ["タグあり", "タグなし"]);
     assert_eq!(names(&e.mnt("タグあり")), ["海", "風景"]);
     assert_eq!(names(&e.mnt("タグあり/海")), ["a.png", "b.jpg"]);
-    assert_eq!(names(&e.mnt("タグなし")), ["a (2).png"]);
+    assert_eq!(names(&e.mnt("タグなし")), ["a.png"]);
     for (path, data) in [
         ("タグあり/海/a.png", &a),
         ("タグあり/海/b.jpg", &b),
-        ("タグなし/a (2).png", &c),
+        ("タグなし/a.png", &c),
     ] {
         assert_eq!(&fs::read(e.mnt(path)).unwrap(), data, "{path}");
         assert_eq!(fs::metadata(e.mnt(path)).unwrap().len(), data.len() as u64);
@@ -54,7 +54,13 @@ fn 一覧と中身と属性() {
         let inode = |p: &str| fs::metadata(e.mnt(p)).unwrap().ino();
         assert_ne!(inode("タグあり/海/a.png"), inode("タグあり/風景/a.png"));
     }
-    for missing in ["x", "タグあり/x", "タグあり/海/x.png", "タグなし/a.png", ".Trash-1000"] {
+    for missing in [
+        "x",
+        "タグあり/x",
+        "タグあり/海/x.png",
+        "タグなし/a (2).png",
+        ".Trash-1000",
+    ] {
         assert_eq!(
             fs::metadata(e.mnt(missing)).unwrap_err().kind(),
             ErrorKind::NotFound,

@@ -119,6 +119,8 @@ pub struct Metadata {
     pub info: ImageInfo,
     /// `dc:subject` の値。加工せず、入っていた順に並べる
     pub subjects: Vec<String>,
+    /// `rusttagfs:Names` の値（`<タグ>/<名前>`）。加工せず、入っていた順に並べる
+    pub names: Vec<String>,
     /// `rusttagfs:Managed` があるか
     pub managed: bool,
     /// `rusttagfs:ImageDate`。1970年からのナノ秒
@@ -262,6 +264,7 @@ fn metadata(format: Format, l: &Layout) -> Metadata {
     let mut meta = Metadata {
         info,
         subjects: Vec::new(),
+        names: Vec::new(),
         managed: false,
         image_date: None,
         xmp: None,
@@ -272,6 +275,9 @@ fn metadata(format: Format, l: &Layout) -> Metadata {
             Ok(x) => {
                 if meta.subjects.is_empty() {
                     meta.subjects = x.subjects;
+                }
+                if meta.names.is_empty() {
+                    meta.names = x.names;
                 }
                 meta.managed |= x.managed;
                 meta.image_date = meta.image_date.or(x.image_date);

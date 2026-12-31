@@ -1741,6 +1741,7 @@ dependencies = [
  "tagfs-meta",
  "tempfile",
  "thiserror",
+ "toml_edit",
  "tracing",
  "unicode-normalization",
  "uuid",
@@ -1930,6 +1931,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

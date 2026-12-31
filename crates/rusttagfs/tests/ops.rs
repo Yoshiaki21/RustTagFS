@@ -46,8 +46,8 @@ fn フォルダの作成と改名と削除() {
     assert_eq!(errno(fs::create_dir(t("海"))), code::EEXIST);
     assert_eq!(errno(fs::create_dir(t("a:b"))), code::EINVAL);
     assert_eq!(errno(fs::create_dir(t(&"長".repeat(65)))), code::EINVAL);
-    assert_eq!(errno(fs::create_dir(e.mnt("x"))), code::EPERM);
-    assert_eq!(errno(fs::create_dir(e.mnt(".Trash-1000"))), code::EPERM);
+    assert_eq!(errno(fs::create_dir(e.mnt("x"))), code::EACCES);
+    assert_eq!(errno(fs::create_dir(e.mnt(".Trash-1000"))), code::EACCES);
     assert_eq!(errno(fs::create_dir(t("海/x"))), code::EPERM);
     // 改名: 同名のタグがあれば拒否する。大文字小文字だけの変更はできる
     fs::create_dir(t("Sea")).unwrap();
@@ -65,8 +65,8 @@ fn フォルダの作成と改名と削除() {
     assert_eq!(names(&e.mnt("タグあり")), ["sea", "空"]);
     assert_eq!(names(&e.mnt("タグなし")), ["b.png"]);
     assert_eq!(names(&t("空")), ["a.png", "c.jpg"]);
-    assert_eq!(errno(fs::remove_dir(e.mnt("タグなし"))), code::EPERM);
-    assert_eq!(errno(fs::remove_dir(e.mnt("タグあり"))), code::EPERM);
+    assert_eq!(errno(fs::remove_dir(e.mnt("タグなし"))), code::EACCES);
+    assert_eq!(errno(fs::remove_dir(e.mnt("タグあり"))), code::EACCES);
     e.stop("-TERM");
     assert_eq!(tags(&e, "a.png"), ["空"]);
     assert_eq!(tags(&e, "b.png"), [""; 0]);
@@ -89,6 +89,8 @@ fn フォルダの作成と改名と削除() {
 #[cfg(not(windows))]
 mod code {
     pub const EPERM: i32 = 1;
+    /// 直下は読み取り専用に見せるので、カーネルが断る
+    pub const EACCES: i32 = 13;
     pub const EEXIST: i32 = 17;
     pub const EINVAL: i32 = 22;
 }
@@ -97,6 +99,7 @@ mod code {
 #[cfg(windows)]
 mod code {
     pub const EPERM: i32 = 5;
+    pub const EACCES: i32 = 5;
     pub const EEXIST: i32 = 183;
     pub const EINVAL: i32 = 123;
 }
@@ -132,7 +135,11 @@ fn 画像の移動() {
     fs::rename(m("タグあり/A/d.png"), m("タグあり/残る/d.png")).unwrap();
     assert_eq!(names(&m("タグあり/A")).len(), 0);
     assert_eq!(names(&m("タグあり/B")), ["a.png", "free.jxl", "新しい名前.png"]);
-    assert_eq!(names(&m("タグあり/残る")), ["a.png", "d.png", "新しい名前.png"]);
+    assert_eq!(
+        names(&m("タグあり/残る")),
+        ["a.png", "c.png", "d.png"],
+        "ほかのタグでの名前は変えない"
+    );
     assert_eq!(names(&m("タグなし")), ["b.png"]);
     assert_eq!(
         (time("タグあり/B/a.png"), time("タグあり/B/free.jxl")),
@@ -141,11 +148,12 @@ fn 画像の移動() {
     );
     // 移動した直後に開いても、書き終えた中身が正しい大きさで読める
     let data = fs::read(m("タグあり/B/free.jxl")).unwrap();
-    assert_eq!(data, fs::read(e.src("free.jxl")).unwrap());
+    assert_eq!(data, fs::read(e.src("B/free.jxl")).unwrap());
     assert_eq!(read_metadata(&m("タグあり/B/free.jxl")).unwrap().subjects, ["B"]);
     e.stop("-TERM");
-    assert!(!e.src("c.png").exists());
-    let now = ["a.png", "b.png", "新しい名前.png", "d.png", "free.jxl"];
+    // 前からタグのある画像は動かさず、初めてタグの付いた画像だけを、そのタグのフォルダへ移す
+    let now = ["a.png", "b.png", "c.png", "d.png", "B/free.jxl"];
+    assert_eq!(read_metadata(&e.src("c.png")).unwrap().names, ["B/新しい名前.png"]);
     assert_eq!(now.map(|n| body_hash(&e.src(n)).unwrap()), hashes);
     assert_eq!(
         now.map(|n| tags(&e, n)),
@@ -166,39 +174,60 @@ fn 画像の改名() {
     e.write("sub/b.png", &image(2, &["A"]));
     e.write("sub/x.png", &image(3, &["C"]));
     e.write("x.png", &image(4, &["C"]));
+    e.write("free.png", &image(5, &[]));
+    let body = body_hash(&e.src("a.png")).unwrap();
     e.mount();
     let m = |p: &str| e.mnt(p);
+    let shift = |from: &str, to: &str| fs::rename(m(&format!("タグあり/{from}")), m(&format!("タグあり/{to}")));
     assert_eq!(names(&m("タグあり/C")), ["x (2).png", "x.png"]);
-    // ほかのフォルダの古い名前を、カーネルに覚えさせておく
-    assert!(m("タグあり/B/a.png").exists());
-    fs::rename(m("タグあり/A/a.png"), m("タグあり/A/猫.png")).unwrap();
+    // タグのフォルダでの改名は、そのタグでの名前だけを変える
+    shift("A/a.png", "A/猫.png").unwrap();
+    until("古い名前が消える", || !m("タグあり/A/a.png").exists());
     assert_eq!(names(&m("タグあり/A")), ["b.png", "猫.png"]);
-    assert_eq!(names(&m("タグあり/B")), ["猫.png"]);
-    assert!(m("タグあり/B/猫.png").exists());
-    until("ほかのフォルダの古い名前が消える", || {
-        !m("タグあり/B/a.png").exists()
-    });
-    assert!(
-        e.src("猫.png").exists() && !e.src("a.png").exists(),
-        "元の画像も改名する"
-    );
-    // 別の画像の名前へは、どのフォルダからも変えられない
-    for (from, to) in [("A/b.png", "A/猫.png"), ("A/b.png", "C/x.png"), ("A/b.png", "A/x.png")] {
-        let r = fs::rename(m(&format!("タグあり/{from}")), m(&format!("タグあり/{to}")));
+    assert_eq!(names(&m("タグあり/B")), ["a.png"]);
+    assert!(e.src("a.png").exists(), "実ファイルの名前は変えない");
+    // 同じフォルダにある別の画像の名前へは変えられない。ほかのフォルダにあるだけならよい
+    for (from, to) in [("A/b.png", "A/猫.png"), ("A/b.png", "C/x.png")] {
         // Windows では「置き換える」指定での改名になるので、その場合の答えが返る
         let want = if cfg!(windows) { code::EPERM } else { code::EEXIST };
-        assert_eq!(errno(r), want, "{from} → {to}");
+        assert_eq!(errno(shift(from, to)), want, "{from} → {to}");
     }
+    shift("A/b.png", "A/x.png").unwrap();
     for to in ["b.jpg", "b", "b.txt", ".b.png", "folder.jpg"] {
-        let r = fs::rename(m("タグあり/A/b.png"), m(&format!("タグあり/A/{to}")));
-        assert_eq!(errno(r), code::EPERM, "{to}");
+        assert_eq!(errno(shift("A/x.png", &format!("A/{to}"))), code::EPERM, "{to}");
     }
-    assert_eq!(names(&m("タグあり/A")), ["b.png", "猫.png"]);
+    // 名前は移動先へ引き継ぐ。`タグなし` へ移すと、実ファイルの名前に戻る
+    shift("A/猫.png", "D/猫.png").unwrap_err();
+    fs::create_dir(m("タグあり/D")).unwrap();
+    shift("A/猫.png", "D/猫.png").unwrap();
+    shift("B/a.png", "B/犬.png").unwrap();
+    fs::rename(m("タグあり/A/x.png"), m("タグなし/x.png")).unwrap();
+    assert_eq!(names(&m("タグなし")), ["b.png", "free.png"]);
+    // タグを改名しても、名前は残る
+    fs::rename(m("タグあり/D"), m("タグあり/E")).unwrap();
+    assert_eq!(names(&m("タグあり/E")), ["猫.png"]);
+    // `タグなし` での改名は、実ファイルの名前を変える
+    fs::rename(m("タグなし/free.png"), m("タグなし/自由.png")).unwrap();
+    assert!(e.src("自由.png").exists() && !e.src("free.png").exists());
+    let r = fs::rename(m("タグなし/b.png"), m("タグなし/自由.png"));
+    assert!(r.is_err() && e.src("sub/b.png").exists());
     e.stop("-TERM");
-    assert_eq!(tags(&e, "猫.png"), ["A", "B"]);
-    // 改名した名前は、起動し直しても変わらない
+    assert_eq!(tags(&e, "a.png"), ["B", "E"]);
+    let mut found = read_metadata(&e.src("a.png")).unwrap().names;
+    found.sort();
+    assert_eq!(found, ["B/犬.png", "E/猫.png"]);
+    assert_eq!(body_hash(&e.src("a.png")).unwrap(), body, "画像は変わらない");
+    assert!(read_metadata(&e.src("sub/b.png")).unwrap().names.is_empty());
+    let shown = |e: &Env| ["B", "C", "E"].map(|t| names(&e.mnt(&format!("タグあり/{t}"))));
+    let want = [vec!["犬.png"], vec!["x (2).png", "x.png"], vec!["猫.png"]];
+    // 付けた名前は、起動し直しても、DB を失っても変わらない
     e.mount();
-    assert_eq!(names(&e.mnt("タグあり/B")), ["猫.png"]);
+    assert_eq!(shown(&e), want);
+    e.stop("-TERM");
+    fs::remove_dir_all(e.src(".rusttagfs")).unwrap();
+    e.mount();
+    assert_eq!(shown(&e), want);
+    assert_eq!(names(&e.mnt("タグなし")), ["b.png", "自由.png"]);
     e.stop("-TERM");
 }
 
@@ -313,9 +342,10 @@ fn コマンドで操作する() {
     run("rm B/c.png");
     // 外へコピーした画像にも、最新のタグが入っている
     assert_eq!(read_metadata(&e.dir.path().join("data/a.png")).unwrap().subjects, ["B"]);
-    assert_eq!(names(&e.mnt("タグなし")), ["c.png"]);
+    assert!(e.dir.path().join("data/c.png").exists(), "見えていた名前で取り出せる");
+    assert_eq!(names(&e.mnt("タグなし")), ["b.png"], "実ファイルの名前に戻る");
     e.stop("-TERM");
-    assert_eq!((tags(&e, "a.png"), tags(&e, "c.png")), (vec!["B".to_owned()], vec![]));
+    assert_eq!((tags(&e, "a.png"), tags(&e, "b.png")), (vec!["B".to_owned()], vec![]));
     assert_eq!(
         read_metadata(&e.src("a.png")).unwrap().image_date,
         Some(1_000_000_000_000_000_000)
@@ -566,11 +596,12 @@ mod windows_only {
         e.mount();
         fs::rename(e.mnt("タグあり/SKY/A.PNG"), e.mnt("タグあり/sky/A.png")).unwrap();
         assert_eq!(names(&e.mnt("タグあり/Sky")), ["A.png"]);
-        assert_eq!(names(&e.src("")).last().unwrap(), "A.png");
+        assert_eq!(names(&e.src("")).last().unwrap(), "a.png", "実ファイルの名前は変えない");
         fs::rename(e.mnt("タグあり/sky"), e.mnt("タグあり/SKY")).unwrap();
         assert_eq!(names(&e.mnt("タグあり")), ["SKY"]);
         e.stop("");
-        assert_eq!(tags(&e, "A.png"), ["SKY"]);
+        assert_eq!(tags(&e, "a.png"), ["SKY"]);
+        assert_eq!(read_metadata(&e.src("a.png")).unwrap().names, ["SKY/A.png"]);
     }
 
     #[test]

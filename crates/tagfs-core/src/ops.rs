@@ -13,8 +13,10 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::db::Db;
-use crate::index::{Image, ImageId, TagId};
-use crate::{FolderId, Library, Node, Recycler, TRASH_DIR, TagError, TagName, is_target, names};
+use crate::index::{Image, ImageId, Names, TagId, file_name};
+use crate::library::is_label;
+use crate::queue::is_at_root;
+use crate::{FolderId, Library, Node, Recycler, TRASH_DIR, TagError, TagName, is_target, names, tree};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpError {
@@ -69,10 +71,48 @@ impl Library {
     }
 
     pub(crate) fn image_at(&self, node: Node) -> Result<(FolderId, ImageId, Image)> {
-        let Node::Image(folder, id) = node else {
+        let Node::Image(folder, id) = self.index().plain(node) else {
             return Err(OpError::Denied);
         };
         Ok((folder, id, self.index().image(id).cloned().ok_or(OpError::NotFound)?))
+    }
+
+    pub(crate) fn is_union(&self, folder: FolderId) -> bool {
+        self.index().is_union(folder)
+    }
+
+    /// 画像を入れるフォルダ。ツリーのフォルダのタグがまだなければ作る。
+    /// 入れられないフォルダ（まとめるだけのものと、複数のタグのもの）なら断る。
+    pub(crate) fn target(&self, folder: Node) -> Result<FolderId> {
+        let tag = {
+            let index = self.index();
+            match index.plain(folder) {
+                Node::Folder(FolderId::Place(p)) => match index.tree.places.get(&p).map(|p| &p.tags[..]) {
+                    Some([tag]) => tag.clone(),
+                    _ => return Err(OpError::Denied),
+                },
+                Node::Folder(f) => return Ok(f),
+                _ => return Err(OpError::Denied),
+            }
+        };
+        Ok(FolderId::Tag(self.make_tag(&tag)?))
+    }
+
+    fn make_tag(&self, name: &TagName) -> Result<TagId> {
+        let mut db = self.db();
+        let known = self.index().tag(name.as_str());
+        if let Some(id) = known {
+            return Ok(id);
+        }
+        let tx = db.transaction()?;
+        let (id, _) = tx.tag(name)?;
+        tx.commit()?;
+        self.index_mut().add_tag(id, name.as_str(), name.key());
+        drop(db);
+        if let Some(l) = self.listener() {
+            l.refresh(&[Node::Tagged]);
+        }
+        Ok(id)
     }
 
     /// 画像の変更を確定する。`more` で、同じトランザクションに変更を足せる。
@@ -83,18 +123,28 @@ impl Library {
         more: impl FnOnce(&crate::db::Tx) -> crate::Result<()>,
     ) -> Result<()> {
         let mut write = HashSet::new();
+        let place: Vec<ImageId> = {
+            let index = self.index();
+            let sorted = |i: &Image| i.tags.iter().any(|t| index.is_sorted(*t));
+            let first = |c: &&Change| is_at_root(&c.new.path) && !sorted(&c.old) && sorted(&c.new);
+            changes.iter().filter(first).map(|c| c.id).collect()
+        };
         let tx = db.transaction()?;
         for c in &changes {
             // タグの名前の変更は、画像の記録には現れない。場所と名前だけの変更でなければ書く
-            let same = c.old.tags == c.new.tags && c.old.image_date == c.new.image_date;
+            let same = c.old.tags == c.new.tags && c.old.names == c.new.names && c.old.image_date == c.new.image_date;
             let only_moved = same && (c.old.path != c.new.path || c.old.name != c.new.name);
             tx.change(c.id, &c.new, !only_moved)?;
             if !only_moved {
                 write.insert(c.id);
             }
         }
+        for id in &place {
+            tx.set_placing(*id, true)?;
+        }
         more(&tx)?;
         tx.commit()?;
+        place.into_iter().for_each(|id| self.queue.place(id));
         for c in &changes {
             debug!(target: "operation", "変更: {} → {}（タグ {:?} → {:?}）", c.old.path.display(), c.new.path.display(), c.old.tags, c.new.tags);
         }
@@ -107,23 +157,17 @@ impl Library {
         {
             let mut index = self.index_mut();
             for c in changes {
-                if c.old.name != c.new.name || c.old.folders() != c.new.folders() {
-                    folders.extend(c.old.folders());
-                    folders.extend(c.new.folders());
+                let kept = |f: &FolderId, a: &Image, b: &Image| b.is_in(*f) && a.name_in(*f) == b.name_in(*f);
+                for f in c.old.folders().into_iter().filter(|f| !kept(f, &c.old, &c.new)) {
+                    gone.push((f, c.old.name_in(f).clone()));
+                    folders.insert(f);
                 }
-                let kept = |f: &FolderId| c.old.name == c.new.name && c.new.folders().contains(f);
-                gone.extend(
-                    c.old
-                        .folders()
-                        .into_iter()
-                        .filter(|f| !kept(f))
-                        .map(|f| (f, c.old.name.clone())),
-                );
+                folders.extend(c.new.folders().into_iter().filter(|f| !kept(f, &c.new, &c.old)));
                 index.put(c.id, c.new);
             }
         }
         if let Some(l) = self.listener() {
-            gone.iter().for_each(|(f, n)| l.changed_name(*f, n));
+            gone.iter().for_each(|(f, n)| l.changed_name(Node::Folder(*f), n));
             l.refresh(&folders.into_iter().map(Node::Folder).collect::<Vec<_>>());
         }
         Ok(())
@@ -134,8 +178,10 @@ impl Library {
         let Some(l) = self.listener() else { return };
         let mut folders = HashSet::new();
         for (old, new) in changes {
-            for f in old.folders().into_iter().filter(|f| !new.is_in(*f)) {
-                l.changed_name(f, &old.name);
+            for f in old.folders() {
+                if !new.is_in(f) || old.name_in(f) != new.name_in(f) {
+                    l.changed_name(Node::Folder(f), old.name_in(f));
+                }
             }
             folders.extend(old.folders());
             folders.extend(new.folders());
@@ -188,7 +234,7 @@ impl Library {
 
     fn remove_tag(&self, id: TagId) -> Result<()> {
         let mut db = self.db();
-        let changes = self.tag_changes(id, |i| i.tags.retain(|t| *t != id))?;
+        let changes = self.tag_changes(id, |i| i.drop_tag(id))?;
         let name = self.index().tag_name(id).cloned().unwrap_or_default();
         info!(target: "operation", "タグを消します: {name}（{} 枚）", changes.len());
         self.apply(&mut db, changes, |tx| tx.remove_tag(id))?;
@@ -205,7 +251,17 @@ impl Library {
         }
         let changes = self.tag_changes(id, |_| {})?;
         self.apply(&mut db, changes, |tx| tx.rename_tag(id, &name))?;
+        let old = self.index().tag_name(id).cloned().unwrap_or_default();
         self.index_mut().rename_tag(id, name.as_str(), name.key());
+        // 書き換えられなくても、タグの改名は済んでいる。このプロセスでは、新しい名前のツリーを見せ続ける
+        if let Ok(old) = TagName::parse(&old)
+            && let Err(e) = tree::rename_in_file(self.root(), &old, &name)
+        {
+            warn!(
+                "{} の「{old}」を「{name}」に書き換えられません。手で直してください: {e}",
+                tree::file(self.root()).display()
+            );
+        }
         Ok(())
     }
 
@@ -213,10 +269,13 @@ impl Library {
     fn tag_changes(&self, id: TagId, edit: impl Fn(&mut Image)) -> Result<Vec<Change>> {
         let index = self.index();
         let folder = index.tag_folder(id).ok_or(OpError::NotFound)?;
+        let mut names = Names::new(&index);
         let change = |(_, id): &(Arc<str>, ImageId)| {
             let old = index.image(*id)?.clone();
             let mut new = old.clone();
             edit(&mut new);
+            names.settle(*id, &mut new, Some(&old));
+            names.change(*id, Some(&old), Some(&new));
             new.image_date = Some(old.shown_time());
             Some(Change { id: *id, old, new })
         };
@@ -240,14 +299,27 @@ impl Library {
     }
 
     pub(crate) fn remove_image(&self, node: Node) -> Result<()> {
+        if let Node::Image(folder, _) = node
+            && self.is_union(folder)
+        {
+            // 外への移動の最後に来る削除と見分けられない。どのタグを外すかも決まらないので、何もせずに見せ直す
+            let name = self.index().name(node);
+            if let (Some(name), Some(l)) = (name, self.listener()) {
+                l.changed_name(Node::Folder(folder), &name);
+                l.refresh(&[Node::Folder(folder)]);
+            }
+            return Ok(());
+        }
         let (folder, id, _) = self.image_at(node)?;
         match folder {
+            FolderId::Place(_) => Err(OpError::NotFound),
             FolderId::Untagged => self.trash(node),
             FolderId::Tag(tag) => {
                 let mut db = self.db();
                 let (_, _, old) = self.image_at(node)?;
                 let mut new = old.clone();
-                new.tags.retain(|t| *t != tag);
+                new.drop_tag(tag);
+                Names::new(&self.index()).settle(id, &mut new, Some(&old));
                 new.image_date = Some(old.shown_time());
                 self.apply(&mut db, vec![Change { id, old, new }], |_| Ok(()))
             }
@@ -391,100 +463,126 @@ impl Library {
     fn rename_found(&self, source: Node, name: Option<&str>, to: Node, new_name: &str) -> Result<()> {
         match source {
             Node::Folder(FolderId::Tag(id)) if to == Node::Tagged => self.rename_folder(id, new_name),
-            node @ Node::Image(source, id) => {
-                let Node::Folder(target) = to else {
-                    return Err(OpError::Denied);
-                };
-                match self.lookup(to, new_name) {
-                    Some(Node::Image(_, other)) if other != id => return Err(OpError::Exists),
-                    Some(Node::Upload(_)) => return Err(OpError::Exists),
-                    _ => {}
-                }
-                // 書いた名前と確定した名前が違う直後の画像なら、確定した名前で扱う
-                let real = self
-                    .index()
-                    .image(id)
-                    .map(|i| i.name.clone())
-                    .ok_or(OpError::NotFound)?;
-                let new_name = if name == Some(new_name) { &*real } else { new_name };
-                let name = &*real;
-                if name == new_name {
-                    let mut db = self.db();
-                    let change = self.move_change(node, source, target)?;
-                    self.apply(&mut db, change.into_iter().collect(), |_| Ok(()))
-                } else {
-                    // ファイル名も変えるので、書き込みと重ならないように占有する
-                    let _lock = self.queue.lock(id);
-                    self.rename_image(node, source, target, new_name)
-                }
-            }
+            node @ Node::Image(..) => self.rename_image(node, name, to, new_name),
             _ => Err(OpError::Denied),
-        }?;
+        }
+    }
+
+    fn rename_image(&self, node: Node, name: Option<&str>, to: Node, new_name: &str) -> Result<()> {
+        let Node::Image(place, id) = node else {
+            return Err(OpError::Denied);
+        };
+        let from = Node::Folder(place);
+        match self.lookup(to, new_name) {
+            Some(Node::Image(_, other)) if other != id => return Err(OpError::Exists),
+            Some(Node::Upload(_)) => return Err(OpError::Exists),
+            _ => {}
+        }
+        let (source, _, _) = self.image_at(node)?;
+        let shown = self.index().name(node).ok_or(OpError::NotFound)?;
+        // 書いた名前と確定した名前が違う直後の画像なら、確定した名前で扱う
+        let wanted = (name != Some(new_name) && *shown != *new_name).then_some(new_name);
+        let Node::Folder(to_folder) = to else {
+            return Err(OpError::Denied);
+        };
+        // 複数のタグのフォルダからの移動では、タグを外さない
+        let (union, to_union) = {
+            let index = self.index();
+            (index.is_union(place), index.is_union(to_folder))
+        };
+        let target = match to_union {
+            true if from == to => source,
+            true => return Err(OpError::Denied),
+            false => self.target(to)?,
+        };
+        if union && target == FolderId::Untagged {
+            return Err(OpError::Denied);
+        }
+        // ファイル名も変えるなら、書き込みと重ならないように占有する
+        let _lock = (target == FolderId::Untagged && wanted.is_some()).then(|| self.queue.lock(id));
+        let mut db = self.db();
+        let (_, _, old) = self.image_at(node)?;
+        if !old.is_in(source) {
+            return Err(OpError::NotFound);
+        }
+        let mut new = old.clone();
+        if source != target
+            && !union
+            && let FolderId::Tag(tag) = source
+        {
+            new.drop_tag(tag);
+        }
+        if let FolderId::Tag(tag) = target {
+            let index = self.index();
+            if index.tag_name(tag).is_none() {
+                return Err(OpError::NotFound);
+            }
+            // 移動先に同じ画像があれば、名前を変える操作でない限り、そこでの名前を保つ
+            if wanted.is_some() || !old.tags.contains(&tag) {
+                let name = wanted.unwrap_or(&shown);
+                check_name(name, wanted.is_some().then_some(&*shown), &old)?;
+                if Names::new(&index).is_used(target, name, id) {
+                    return Err(OpError::Exists);
+                }
+                new.add_tag(tag, name.into());
+            }
+        }
+        if new.tags != old.tags || new.names != old.names {
+            new.image_date = Some(old.shown_time());
+        }
+        // ほかのタグが残るなら `タグなし` には出ないので、名前の指定は使わない
+        let result = match wanted.filter(|_| target == FolderId::Untagged && new.is_untagged()) {
+            Some(name) => {
+                check_name(name, Some(&shown), &old)?;
+                if Names::new(&self.index()).is_used(target, name, id) {
+                    return Err(OpError::Exists);
+                }
+                self.rename_file(&mut db, id, old, new, name)
+            }
+            None => {
+                Names::new(&self.index()).settle(id, &mut new, Some(&old));
+                let changed = new != old;
+                self.apply(
+                    &mut db,
+                    changed.then_some(Change { id, old, new }).into_iter().collect(),
+                    |_| Ok(()),
+                )
+            }
+        };
+        drop(db);
+        result?;
         // カーネルは移動前の inode のまま覚えているので、引き直させる
-        if let (Some(l), Node::Folder(f)) = (self.listener(), to) {
-            l.changed_name(f, new_name);
+        if let Some(l) = self.listener() {
+            l.changed_name(to, new_name);
+            if from != to {
+                // 同じタグのほかの場所や、複数のタグのフォルダからは、なくならない
+                l.changed_name(from, &shown);
+                l.refresh(&[from, to]);
+            }
         }
         Ok(())
     }
 
-    /// タグの付け替え。何も変わらなければ `None`。DBのロックを持ったまま呼ぶこと。
-    fn move_change(&self, node: Node, source: FolderId, target: FolderId) -> Result<Option<Change>> {
-        let (_, id, old) = self.image_at(node)?;
-        if source == target {
-            return Ok(None);
-        }
-        let mut new = old.clone();
-        if let FolderId::Tag(tag) = source {
-            new.tags.retain(|t| *t != tag);
-        }
-        if let FolderId::Tag(tag) = target {
-            if self.index().tag_name(tag).is_none() {
-                return Err(OpError::NotFound);
-            }
-            if !new.tags.contains(&tag) {
-                new.tags.push(tag);
-            }
-        }
-        new.image_date = Some(old.shown_time());
-        Ok(Some(Change { id, old, new }))
-    }
-
-    fn rename_image(&self, node: Node, source: FolderId, target: FolderId, new_name: &str) -> Result<()> {
-        let extension = |n: &str| Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase());
-        let mut db = self.db();
-        let (_, id, old) = self.image_at(node)?;
-        if !is_target(new_name) || new_name.starts_with('.') || new_name.contains('/') {
-            return Err(OpError::Denied);
-        }
-        if extension(new_name) != extension(&old.name) || Format::from_extension(new_name).is_none() {
-            return Err(OpError::Denied);
-        }
-        // Windows では、大文字小文字だけの変更で自分自身が見つかる
-        if self.index().image_named(new_name).is_some_and(|other| other != id) {
-            return Err(OpError::Exists);
-        }
-        let mut change = self.move_change(node, source, target)?.unwrap_or_else(|| Change {
-            id,
-            new: old.clone(),
-            old: old.clone(),
-        });
+    /// 実ファイルの名前を変える。画像を占有した状態で呼ぶこと。
+    fn rename_file(&self, db: &mut Db, id: ImageId, old: Image, mut new: Image, name: &str) -> Result<()> {
         // 元フォルダに同じ名前のファイルがあれば、実体の名前にだけ番号を付ける
         let dir = old.path.parent().unwrap_or(Path::new(""));
-        let own = old.path.file_name().unwrap_or_default().to_string_lossy();
-        let real = names::unique(new_name, |n| {
+        let own = old.file_name();
+        let real = names::unique(name, |n| {
             let same = cfg!(windows) && names::fold(n) == names::fold(&own);
             !same && self.root().join(dir).join(n).symlink_metadata().is_ok()
         });
-        change.new.path = dir.join(real);
-        change.new.name = new_name.into();
-        let (a, b) = (self.root().join(&old.path), self.root().join(&change.new.path));
+        new.path = dir.join(real);
+        new.name = name.into();
+        let (a, b) = (self.root().join(&old.path), self.root().join(&new.path));
         tagfs_meta::rename(&a, &b)?;
         // ここで落ちても、次の起動で大きさと更新時刻から改名と分かる
-        self.apply(&mut db, vec![change], |_| Ok(())).inspect_err(|_| {
-            if let Err(e) = tagfs_meta::rename(&b, &a) {
-                warn!("{} の名前を戻せません: {e}", b.display());
-            }
-        })
+        self.apply(db, vec![Change { id, old, new }], |_| Ok(()))
+            .inspect_err(|_| {
+                if let Err(e) = tagfs_meta::rename(&b, &a) {
+                    warn!("{} の名前を戻せません: {e}", b.display());
+                }
+            })
     }
 
     /// 見せる更新日時を変える（`touch` など）。
@@ -502,5 +600,20 @@ impl Library {
             ..old.clone()
         };
         self.apply(&mut db, vec![Change { id, old, new }], |_| Ok(()))
+    }
+}
+
+/// 改名できる名前か。拡張子は変えられない。`before` が `None` なら、前からの名前なので確かめない。
+fn check_name(name: &str, before: Option<&str>, image: &Image) -> Result<()> {
+    let extension = |n: &str| Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase());
+    let bad = |before: &str| {
+        !is_target(name)
+            || !is_label(name, &file_name(&image.path))
+            || Format::from_extension(name).is_none()
+            || extension(name) != extension(before)
+    };
+    match before.is_some_and(bad) {
+        true => Err(OpError::Denied),
+        false => Ok(()),
     }
 }

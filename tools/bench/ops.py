@@ -90,8 +90,8 @@ try:
     print(f"{MOVES} 枚のコピー（比較用、ふつうのフォルダへ）: {ms(lambda: copy(root / 'plain')):.0f}ms")
     start = time.perf_counter()
     print(f"{MOVES} 枚の取り込み（cp が終わるまで）: {ms(lambda: copy(tags / '計測1')):.0f}ms")
-    # 確定すると元フォルダに現れる
-    while not all((root / "src" / f.name).exists() for f in files):
+    # 確定すると、元フォルダの中のタグのフォルダに現れる
+    while not all((root / "src/計測1" / f.name).exists() for f in files):
         os.sched_yield()
     print(f"  すべて確定するまで: {(time.perf_counter() - start) * 1000:.0f}ms")
     print(f"{MOVES} 枚の仮想フォルダ内コピー: {ms(lambda: subprocess.run(['cp', *(tags / '計測1' / f.name for f in files), tags / '計測2'], check=True)):.0f}ms")

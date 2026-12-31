@@ -11,7 +11,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tagfs_core::{Entry, FolderId, Library, Listener, Node, TAGGED, UNTAGGED};
+use tagfs_core::{Entry, Library, Listener, Node, TAGGED};
 use tracing::debug;
 use windows::Win32::Foundation::NTSTATUS;
 use windows::Win32::Storage::FileSystem::{
@@ -144,13 +144,12 @@ impl Screen {
                 .chain(names.map(|(_, n)| &**n))
                 .filter(|n| !now.contains_key(*n))
                 .collect();
-            let filter = match folder {
-                Node::Tagged => FILE_NOTIFY_CHANGE_DIR_NAME.0,
-                _ => FILE_NOTIFY_CHANGE_FILE_NAME.0,
-            };
             let event = |name: &str, action| Event {
                 path: format!("{place}\\{name}"),
-                filter,
+                filter: match before.get(name).or_else(|| now.get(name)) {
+                    Some(Node::Folder(_) | Node::Tagged) => FILE_NOTIFY_CHANGE_DIR_NAME.0,
+                    _ => FILE_NOTIFY_CHANGE_FILE_NAME.0,
+                },
                 action,
             };
             out.extend(gone.into_iter().map(|n| event(n, FILE_ACTION_REMOVED)));
@@ -158,15 +157,11 @@ impl Screen {
             out.extend(new.map(|n| event(n, FILE_ACTION_ADDED)));
         }
         for image in pending.images {
-            let folder = image.parent();
+            let folder = library.index().parent(image);
             if !lock(&self.shown).contains_key(&folder) || !is_file(image) {
                 continue;
             }
-            let Node::Image(f, id) = image else { continue };
-            let name = {
-                let index = library.index();
-                index.image(id).filter(|i| i.is_in(f)).map(|i| i.name.clone())
-            };
+            let name = library.index().name(image);
             if let (Some(place), Some(name)) = (path(library, folder), name) {
                 out.push(Event {
                     path: format!("{place}\\{name}"),
@@ -202,8 +197,12 @@ impl Event {
 fn path(library: &Library, node: Node) -> Option<String> {
     match node {
         Node::Tagged => Some(format!("\\{TAGGED}")),
-        Node::Folder(FolderId::Untagged) => Some(format!("\\{UNTAGGED}")),
-        Node::Folder(FolderId::Tag(t)) => Some(format!("\\{TAGGED}\\{}", library.index().tag_name(t)?)),
+        // 直下のものは、`\` と名前だけになる
+        Node::Root => Some(String::new()),
+        Node::Folder(f) => {
+            let path = library.index().folder_path(f)?;
+            Some(path.iter().map(|p| format!("\\{}", p.to_string_lossy())).collect())
+        }
         _ => None,
     }
 }
@@ -227,10 +226,8 @@ impl Listener for Changes {
         self.rewritten(nodes);
     }
 
-    fn changed_name(&self, folder: FolderId, name: &str) {
-        lock(&self.screen.pending)
-            .names
-            .insert((Node::Folder(folder), name.to_owned()));
+    fn changed_name(&self, folder: Node, name: &str) {
+        lock(&self.screen.pending).names.insert((folder, name.to_owned()));
     }
 
     fn refresh(&self, folders: &[Node]) {

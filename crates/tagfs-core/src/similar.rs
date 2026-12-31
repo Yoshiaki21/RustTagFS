@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use tagfs_meta::{body_hash, read_metadata};
 use tracing::warn;
 
-use crate::index::{Image, ImageId};
+use crate::index::{Image, ImageId, Names};
 use crate::ops::{Change, OpError, Result};
 use crate::scan::mtime_nanos;
 use crate::{Library, TagName};
@@ -145,9 +145,10 @@ impl Library {
             let mut new = old.clone();
             for t in &source.tags {
                 if !new.tags.contains(t) {
-                    new.tags.push(*t);
+                    new.add_tag(*t, new.file_name().into());
                 }
             }
+            Names::new(&self.index()).settle(to, &mut new, Some(&old));
             new.has_other_tags |= !others.is_empty();
             new.image_date = Some(old.shown_time());
             let tags = new.tags.clone();

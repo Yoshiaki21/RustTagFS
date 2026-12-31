@@ -50,6 +50,7 @@ pub(crate) fn run(receive: &Receiver<Vec<Node>>, library: &Weak<Library>, mount:
 fn path(library: &Library, node: Node) -> Option<PathBuf> {
     let index = library.index();
     match node {
+        Node::Root => Some(PathBuf::new()),
         Node::Tagged => Some(TAGGED.into()),
         Node::Folder(folder) => Some(index.folder_path(folder)?),
         _ => None,
