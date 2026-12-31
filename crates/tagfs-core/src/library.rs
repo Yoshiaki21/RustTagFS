@@ -305,17 +305,15 @@ fn find_moves(
 }
 
 /// なくなった画像と新しいファイルのうち、サイズと更新時刻（ナノ秒）が一致する組を、移動・改名とみなす。
-/// 候補が2つ以上あれば決めつけない。
+/// 候補が2つ以上あれば、ファイル名も同じ組を選ぶ。それでも1つに決まらなければ、決めつけない。
 pub(crate) fn pair_moves(gone: &[(ImageId, &Image)], new: &[&Found]) -> HashMap<PathBuf, ImageId> {
     let mut pairs = pair_by(gone, new, |_| None);
-    // Windows では、続けて作ったファイルの更新時刻が重なることがある。
+    // 続けて作ったファイルや、時刻を秒までしか残さないソフトが写したファイルでは、更新時刻が重なる。
     // フォルダごと移動されたときに全部を別の画像とみなさないよう、ファイル名でも見分ける
-    if cfg!(windows) {
-        let taken: HashSet<ImageId> = pairs.values().copied().collect();
-        let gone: Vec<_> = gone.iter().filter(|(id, _)| !taken.contains(id)).copied().collect();
-        let new: Vec<_> = new.iter().filter(|f| !pairs.contains_key(&f.path)).copied().collect();
-        pairs.extend(pair_by(&gone, &new, |p| p.file_name().map(ToOwned::to_owned)));
-    }
+    let taken: HashSet<ImageId> = pairs.values().copied().collect();
+    let gone: Vec<_> = gone.iter().filter(|(id, _)| !taken.contains(id)).copied().collect();
+    let new: Vec<_> = new.iter().filter(|f| !pairs.contains_key(&f.path)).copied().collect();
+    pairs.extend(pair_by(&gone, &new, |p| p.file_name().map(ToOwned::to_owned)));
     pairs
 }
 

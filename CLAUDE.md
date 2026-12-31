@@ -201,7 +201,7 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 - Windows の内部のパスは、正規化した `\\?\` 付きのまま使う（260文字を超えるパスのため）。画面とログに出すときだけ `paths::plain` で外す
 - `.ps1` は BOM 付き UTF-8 で保存する（Windows PowerShell 5.1 が日本語を読み違えるため）。変数名は大文字小文字を区別しない
 - Windows でファイルを改名・削除するときは `tagfs_meta::{rename,patiently}` を通す。作ったばかりのファイルは、カーネルがつかんでいて1秒ほど差し替えられないことがある
-- Windows では、続けて作ったファイルの更新時刻が重なることがある。移動の判定（`pair_moves`）は、候補が複数ならファイル名でも見分ける
+- 続けて作ったファイルなどは、更新時刻が重なることがある（とくに Windows）。移動の判定（`pair_moves`）は、候補が複数ならファイル名でも見分ける
 - Windows では閉じるとき（`cleanup`）にエラーを返せない。取り込みの失敗は `Listener::failed` から通知とログで知らせる
 - Windows では `ReplaceFileW` で入れ替えるソフトの保存は失敗する（元の画像は変わらない）
 - ExifTool は、終わるように頼んでから止める。13.59 以前は入力を閉じても終わらず、別のプログラム経由（Chocolatey など）だと、止めても本物が残る
