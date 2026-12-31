@@ -298,7 +298,10 @@ fn 名前はフォルダごとに調べる() {
     fs::write(e.mnt("タグあり/B/a.png"), &other).unwrap();
     assert_eq!(names(&e.mnt("タグあり/B")), ["a.png"]);
     assert_eq!(names(&e.mnt("タグなし")), ["a.png", "free.png"]);
-    assert_eq!(sources(&e), ["B/a (2).png", "B/a.png", "a.png", "free.png"]);
+    // 裏でタグを書いている間は、一時ファイルがある
+    until("書き終わる", || {
+        sources(&e) == ["B/a (2).png", "B/a.png", "a.png", "free.png"]
+    });
     // 直後に移動や改名もできる
     assert!(sh(&e, "mv B/a.png A/a2.png"));
     assert_eq!(names(&e.mnt("タグあり/A")), ["a.png", "a2.png"]);
@@ -783,7 +786,10 @@ mod windows_only {
         fs::write(e.mnt("タグあり/B/a.png"), &other).unwrap();
         assert_eq!(names(&e.mnt("タグあり/B")), ["a.png"]);
         assert_eq!(names(&e.mnt("タグなし")), ["A.PNG", "free.png"]);
-        assert_eq!(sources(&e), ["B/A.PNG", "B/a (2).png", "a.png", "free.png"]);
+        // 裏でタグを書いている間は、一時ファイルがある
+        until("書き終わる", || {
+            sources(&e) == ["B/A.PNG", "B/a (2).png", "a.png", "free.png"]
+        });
         // 直後に移動や改名もできる
         fs::rename(e.mnt("タグあり/B/a.png"), e.mnt("タグあり/A/a2.png")).unwrap();
         assert_eq!(names(&e.mnt("タグあり/A")), ["a.png", "a2.png"]);
