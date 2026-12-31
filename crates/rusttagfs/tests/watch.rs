@@ -74,18 +74,26 @@ fn 外部での追加と削除() {
     e.stop("-TERM");
 }
 
+/// 更新時刻を決めて、元フォルダに画像を置く。続けて作ったファイルの時刻は環境によって重なり、移動を見分けられなくなるため。
+/// 時刻を変える前の状態を監視に見られないよう、外で作ってから移す。
+fn put(e: &Env, name: &str, data: &[u8], seconds: u64) {
+    let temp = e.dir.path().join("data/put");
+    fs::write(&temp, data).unwrap();
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000 + seconds);
+    let f = File::options().write(true).open(&temp).unwrap();
+    f.set_modified(time).unwrap();
+    drop(f);
+    fs::create_dir_all(e.src(name).parent().unwrap()).unwrap();
+    fs::rename(&temp, e.src(name)).unwrap();
+}
+
 #[test]
 fn 多くの画像の追加と削除() {
     let mut e = setup();
     for i in 0..1000 {
-        let name = format!("many/{i:04}.png");
-        e.write(&name, &png(8, 8, i, 64, &[]));
-        if cfg!(windows) {
-            // 続けて作ったファイルの更新時刻は、環境によって重なる。必ず重なるようにして確かめる
-            let f = File::options().write(true).open(e.src(&name)).unwrap();
-            f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000))
-                .unwrap();
-        }
+        // Windows では、時刻が重なってもファイル名で見分ける。必ず重なるようにして確かめる
+        let time = if cfg!(windows) { 0 } else { i };
+        put(&e, &format!("many/{i:04}.png"), &png(8, 8, i, 64, &[]), time);
     }
     until("すべて現れる", || names(&e.mnt("タグなし")).len() == 1001);
     fs::rename(e.src("many"), e.src("moved")).unwrap();
@@ -124,7 +132,7 @@ fn 外部での移動と改名() {
 fn まとめて移動しても名前が重ならない() {
     let mut e = setup();
     for i in 0..6 {
-        e.write(&format!("old/{i}.png"), &image(40 + i, &["M"], true));
+        put(&e, &format!("old/{i}.png"), &image(40 + i, &["M"], true), i);
     }
     shows(
         &e,

@@ -205,6 +205,7 @@ impl Watch {
         let mut new: Vec<_> = found.into_values().collect();
         // 名前の番号が、見つかった順に左右されないようにする
         new.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        self.find_left(&new);
         self.follow_moves(&mut new);
 
         let read: Vec<_> = changed
@@ -239,6 +240,27 @@ impl Watch {
                         error!("{} を追加できません: {e}", p.display());
                     }
                 }
+            }
+        }
+    }
+
+    /// 新しいファイルの移動元かもしれない画像がなくなっていれば、見つからない画像に加える。
+    ///
+    /// 移動先と移動元の見直しは、同じ回になるとは限らない。移動先が先だと、新しい画像とみなしてしまう。
+    fn find_left(&mut self, new: &[Found]) {
+        if new.is_empty() {
+            return;
+        }
+        let keys: HashSet<_> = new.iter().map(|f| (f.size, f.mtime)).collect();
+        let same: Vec<_> = {
+            let index = self.library.index();
+            let images = index.images().filter(|(_, i)| keys.contains(&(i.size, i.mtime)));
+            images.map(|(id, i)| (id, i.path.clone())).collect()
+        };
+        for (id, path) in same {
+            let now = self.library.root().join(path).symlink_metadata();
+            if now.is_err_and(|e| is_gone(&e)) {
+                self.missing.entry(id).or_insert_with(|| Instant::now() + GONE);
             }
         }
     }
@@ -617,6 +639,48 @@ fn unused_name(tx: &crate::db::Tx, changed: &HashMap<String, bool>, name: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 移動先と移動元の通知が別々の回に分かれても、どちらが先でも、移動とみなす。
+    #[test]
+    fn 移動先を先に見直しても移動とみなす() {
+        for order in [["new", "old"], ["old", "new"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            std::fs::create_dir_all(src.join("old")).unwrap();
+            for (i, name) in ["old/a.png", "keep.png"].iter().enumerate() {
+                let data = tagfs_meta::testimg::png(8, 8, i as u64, 64 + i, &[]);
+                std::fs::write(src.join(name), data).unwrap();
+            }
+            let db = dir.path().join("tagfs.db");
+            let src = src.canonicalize().unwrap();
+            let (library, _) = Library::open(&src, &db, Path::new("exiftool")).unwrap();
+            let id = |p: &str| {
+                let index = library.index();
+                index.images().find(|(_, i)| i.path == Path::new(p)).map(|(id, _)| id)
+            };
+            let before = id("old/a.png").unwrap();
+            let library = Arc::new(library);
+            let mut watch = Watch {
+                library: library.clone(),
+                due: HashMap::new(),
+                missing: HashMap::new(),
+            };
+            std::fs::create_dir(src.join("new")).unwrap();
+            std::fs::rename(src.join("old/a.png"), src.join("new/a.png")).unwrap();
+            for place in order {
+                watch.compare(HashSet::from([PathBuf::from(place)]));
+            }
+            let index = library.index();
+            let (_, image) = index.images().find(|(id, _)| *id == before).unwrap();
+            assert_eq!(
+                (&*image.path, &*image.name),
+                (Path::new("new/a.png"), "a.png"),
+                "{order:?}"
+            );
+            assert_eq!(index.image_count(), 2);
+            assert!(watch.missing.is_empty());
+        }
+    }
 
     #[test]
     fn 見直す場所() {
