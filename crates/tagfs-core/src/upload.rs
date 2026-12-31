@@ -981,8 +981,9 @@ impl Library {
         let trash = self.trash_path(OVERWRITTEN_DIR, &image.path)?;
         let kept = trash.strip_prefix(self.root()).unwrap_or(&trash).to_owned();
         keep_old(&path, &trash)?;
+        // 差し替えた後に調べると、直後の外部での保存を、自分が書いたものと取り違える
+        let found = fs::metadata(&u.path)?;
         replace(&u.path, &path)?;
-        let found = fs::metadata(&path)?;
         let new = Image {
             size: found.len(),
             mtime: mtime_nanos(&found)?,

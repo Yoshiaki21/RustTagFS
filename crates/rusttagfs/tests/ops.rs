@@ -251,7 +251,7 @@ fn 画像の削除() {
         until("戻した画像が見える", || m("タグなし/a.png").exists());
         fs::rename(path, &files[0]).unwrap();
     }
-    assert!(names(&e.src(".rusttagfs/staging")).is_empty(), "予備は残さない");
+    assert!(common::files(&e, ".rusttagfs/staging").is_empty(), "予備は残さない");
     // 移す前に、最新のタグを書き終えている
     assert_eq!(read_metadata(&files[0]).unwrap().subjects, [""; 0]);
     e.stop("-TERM");

@@ -111,12 +111,14 @@ impl Writer {
         }
         // 自分が開いたままだと、差し替えられない環境がある（Windows）
         drop(file);
+        // 差し替えた後に調べると、直後の外部での保存を、自分が書いたものと取り違える
+        let written = out.metadata()?;
         // 読み取り専用の画像でも一時ファイルには書けるように、権限は最後に合わせる
         swap(temp, path, Some(before.permissions()))?;
         sync_dir(path)?;
         Ok(Written {
             metadata: new,
-            file: out.metadata()?,
+            file: written,
             changed: true,
         })
     }
