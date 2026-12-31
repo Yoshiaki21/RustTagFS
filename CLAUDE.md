@@ -88,6 +88,7 @@
 | 実際にマウントする結合テスト（表示 / 操作 / 取り込みと上書き / 監視と設定 / 移行 / 似た画像 / 終了と画面なしの起動 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,import,watch,migrate,similar,session,common/mod}.rs` |
 | 一覧 / タグ操作と取り込み（それぞれ Linux / Windows） / 移行の速度の計測 | `tools/bench/{list.sh,list.ps1,ops.py,ops.ps1,migrate.sh}` |
 | Dolphin / Windows での手動確認の手順 | `docs/手動確認.md`、`docs/手動確認-windows.md` |
+| CachyOS と Windows で同じ元フォルダ（NTFS）を使う手動確認の手順 | `docs/手動確認-ntfs.md` |
 | 隔離したKDE環境で Dolphin を自動操作する | `tools/investigate/` |
 | CI（Linux では NTFS に置いた元フォルダでも試す） | `.github/workflows/ci.yml` |
 | imageviewer（別ソフト）で Delete すると落ちる原因と直し方 | `docs/imageviewer修正指示書.md` |
