@@ -53,6 +53,7 @@
 | 仕様を確認する | `docs/指示書.md` |
 | 指示書の後に決めたこと（指示書より優先） | `docs/決定事項.md` |
 | Dolphin・cp・mv が出す呼び出しと設計への影響 | `docs/dolphin調査.md` |
+| ほかのソフトがタグを読むための仕様（書き方を変えたら直す） | `docs/タグ仕様.md` |
 | 起動時の突き合わせ、タグの復元の判断 | `crates/tagfs-core/src/library.rs` |
 | メモリの索引（フォルダごとの表） | `crates/tagfs-core/src/index.rs` |
 | 仮想フォルダでの操作（作成・移動・改名・削除・開く） | `crates/tagfs-core/src/ops.rs` |
