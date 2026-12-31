@@ -78,13 +78,24 @@ fn 外部での追加と削除() {
 fn 多くの画像の追加と削除() {
     let mut e = setup();
     for i in 0..1000 {
-        e.write(&format!("many/{i:04}.png"), &png(8, 8, i, 64, &[]));
+        let name = format!("many/{i:04}.png");
+        e.write(&name, &png(8, 8, i, 64, &[]));
+        if cfg!(windows) {
+            // 続けて作ったファイルの更新時刻は、環境によって重なる。必ず重なるようにして確かめる
+            let f = File::options().write(true).open(e.src(&name)).unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000))
+                .unwrap();
+        }
     }
     until("すべて現れる", || names(&e.mnt("タグなし")).len() == 1001);
     fs::rename(e.src("many"), e.src("moved")).unwrap();
     std::fs::remove_file(e.src("moved/0000.png")).unwrap();
     until("移動先で読める", || fs::read(e.mnt("タグなし/0999.png")).is_ok());
     until("1枚だけ消える", || names(&e.mnt("タグなし")).len() == 1000);
+    if cfg!(windows) {
+        let all = names(&e.mnt("タグなし"));
+        assert!(all.iter().all(|n| !n.contains('(')), "移動しただけで番号を付けない");
+    }
     fs::remove_dir_all(e.src("moved")).unwrap();
     shows(&e, "タグなし", &["free.png"]);
     e.stop("-TERM");

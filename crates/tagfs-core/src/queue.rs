@@ -20,6 +20,9 @@ use crate::{Library, Node};
 /// 外部で保存された画像に書くまで、最後の変更から待つ時間（指示書7章）。
 pub(crate) const SETTLE: Duration = Duration::from_secs(2);
 
+/// ほかがつかんでいるせいの失敗を、異常とみなすまでの回数。
+const BUSY_LIMIT: u32 = 3;
+
 /// 更新時刻が、ついさっきか。
 pub(crate) fn is_recent(mtime: i64) -> bool {
     let at = UNIX_EPOCH + Duration::from_nanos(u64::try_from(mtime).unwrap_or(0));
@@ -270,8 +273,11 @@ impl Library {
                     let n = s.failures.entry(id).or_default();
                     *n += 1;
                     let wait = Duration::from_secs(1 << (*n).min(8));
+                    // Windows では、作ったばかりの画像を差し替えられないことがある。待てば書けるので、続いたときだけ知らせる
+                    let busy = matches!(&e, OpError::Io(e) if tagfs_meta::is_busy(e));
+                    let again = busy && *n < BUSY_LIMIT;
                     // 同じ失敗でログを埋めない
-                    if *n == 1 {
+                    if *n == if busy { BUSY_LIMIT } else { 1 } {
                         error!(
                             "画像 {id} にタグを書けません（{}秒後から再試行します）: {e}",
                             wait.as_secs()
@@ -281,6 +287,8 @@ impl Library {
                     }
                     if !s.finishing {
                         s.retry.insert((Instant::now() + wait, id));
+                    } else if again {
+                        s.list(id);
                     }
                 }
             }

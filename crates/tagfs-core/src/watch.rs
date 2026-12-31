@@ -16,7 +16,7 @@ use tagfs_meta::{MetaError, Metadata, TEMP_PREFIX, check, read_metadata};
 use tracing::{debug, error, info, warn};
 
 use crate::index::{Image, ImageId};
-use crate::library::decide;
+use crate::library::{decide, pair_moves};
 use crate::ops::{Change, OpError};
 use crate::queue::{SETTLE, is_recent};
 use crate::scan::{Found, find, real_path, scan_dir};
@@ -243,33 +243,25 @@ impl Watch {
         }
     }
 
-    /// 大きさと更新時刻が一致する組を、移動・改名とみなす。候補が2つ以上あれば決めつけない。
+    /// 外部での移動・改名を反映する。残りは新しい画像として扱う。
     fn follow_moves(&mut self, new: &mut Vec<Found>) {
         if new.is_empty() || self.missing.is_empty() {
             return;
         }
-        let mut gone: HashMap<(u64, i64), Vec<ImageId>> = HashMap::new();
-        {
-            let index = self.library.index();
-            for id in self.missing.keys() {
-                if let Some(i) = index.image(*id) {
-                    gone.entry((i.size, i.mtime)).or_default().push(*id);
-                }
-            }
-        }
-        let mut same: HashMap<(u64, i64), usize> = HashMap::new();
-        for f in new.iter() {
-            *same.entry((f.size, f.mtime)).or_default() += 1;
-        }
         let library = self.library.clone();
+        let pairs = {
+            let index = library.index();
+            let gone: Vec<_> = self
+                .missing
+                .keys()
+                .filter_map(|id| Some((*id, index.image(*id)?)))
+                .collect();
+            pair_moves(&gone, &new.iter().collect::<Vec<_>>())
+        };
         new.retain(|f| {
-            let key = (f.size, f.mtime);
-            let Some([id]) = gone.get(&key).map(Vec::as_slice) else {
+            let Some(id) = pairs.get(&f.path) else {
                 return true;
             };
-            if same[&key] != 1 {
-                return true;
-            }
             match library.moved_outside(*id, f) {
                 Ok(true) => {
                     self.missing.remove(id);

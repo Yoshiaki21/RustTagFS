@@ -246,6 +246,30 @@ fn 見分けのつかない移動は新しい画像として読む() {
     );
 }
 
+/// Windows では、続けて作ったファイルの更新時刻が重なることがある。
+#[cfg(windows)]
+#[test]
+fn 更新時刻が重なってもフォルダごとの移動を見分ける() {
+    let e = Env::new();
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let names = ["a.png", "b.png", "x/same.png", "y/same.png"];
+    e.write("keep.png", &image(2, &["川"], true));
+    for n in names {
+        e.write(&format!("old/{n}"), &image(1, &["海"], true));
+        let f = fs::File::options()
+            .write(true)
+            .open(e.path(&format!("old/{n}")))
+            .unwrap();
+        f.set_modified(time).unwrap();
+    }
+    e.open();
+    fs::rename(e.path("old"), e.path("new")).unwrap();
+    let (lib, r) = e.open();
+    // 名前まで同じものが2つあれば、決めつけない
+    assert_eq!((r.moved, r.added, r.removed, r.images), (2, 2, 2, 5));
+    assert_eq!(tagged(&lib, "海")[..2], ["a.png", "b.png"]);
+}
+
 #[test]
 fn 元フォルダが空ならDBの記録を消さずに止まる() {
     let e = Env::new();

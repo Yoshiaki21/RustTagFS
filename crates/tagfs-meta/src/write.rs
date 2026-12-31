@@ -250,19 +250,24 @@ fn swap(temp: TempPath, to: &Path, permissions: Option<Permissions>) -> io::Resu
     result
 }
 
-/// ほかのソフトが一瞬だけファイルをつかんでいるせいの失敗なら、少しの間やり直す。
+/// ほかがファイルをつかんでいるせいの失敗か。Windows でだけ真になる。
+pub fn is_busy(e: &io::Error) -> bool {
+    // アクセス拒否、共有違反、メモリに割り当てられている
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 1224))
+}
+
+/// ほかがファイルをつかんでいるせいの失敗なら、少しの間やり直す。
 ///
-/// Windows では、作ったばかりのファイルをウイルス対策などが開くことがあり、その間は改名も削除もできない。
+/// Windows では、作ったばかりのファイルをカーネルがしばらくつかむことがあり、その間は差し替えられない。
+/// ふつうは0.3秒以内に放すが、混んでいると1秒を超える（docs/windows調査.md）。
 pub fn patiently<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     #[cfg(windows)]
     {
         use std::time::{Duration, Instant};
-        /// アクセス拒否、共有違反、メモリに割り当てられている
-        const BUSY: [i32; 3] = [5, 32, 1224];
         let limit = Instant::now() + Duration::from_secs(1);
         loop {
             match run() {
-                Err(e) if e.raw_os_error().is_some_and(|n| BUSY.contains(&n)) && Instant::now() < limit => {
+                Err(e) if is_busy(&e) && Instant::now() < limit => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 r => return r,

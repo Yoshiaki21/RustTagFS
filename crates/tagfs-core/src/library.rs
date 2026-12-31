@@ -1,6 +1,7 @@
 //! 元フォルダ・DB・索引をまとめて扱う。
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -282,35 +283,64 @@ fn compare(files: Vec<Found>, images: &HashMap<ImageId, Image>) -> (Vec<Todo>, H
     (todo, missing)
 }
 
-/// サイズと更新時刻（ナノ秒）が一致する組を、停止中の移動・改名とみなす。
-/// 候補が2つ以上あれば決めつけず、新しい画像として読み直す。
+/// 停止中の移動・改名を見つける。見分けのつかないものは、新しい画像として読み直す。
 fn find_moves(
     todo: &mut Vec<Todo>,
     missing: &mut HashSet<ImageId>,
     images: &HashMap<ImageId, Image>,
 ) -> Vec<(ImageId, PathBuf)> {
-    let mut gone: HashMap<(u64, i64), Vec<ImageId>> = HashMap::new();
-    for id in missing.iter() {
-        let i = &images[id];
-        gone.entry((i.size, i.mtime)).or_default().push(*id);
-    }
-    let mut new: HashMap<(u64, i64), usize> = HashMap::new();
-    for t in todo.iter().filter(|t| t.old.is_none()) {
-        *new.entry((t.found.size, t.found.mtime)).or_default() += 1;
-    }
+    let gone: Vec<_> = missing.iter().map(|id| (*id, &images[id])).collect();
+    let new: Vec<_> = todo.iter().filter(|t| t.old.is_none()).map(|t| &t.found).collect();
+    let pairs = pair_moves(&gone, &new);
     let mut moves = Vec::new();
-    todo.retain(|t| {
-        let key = (t.found.size, t.found.mtime);
-        match gone.get(&key).map(Vec::as_slice) {
-            Some([id]) if t.old.is_none() && new[&key] == 1 => {
-                missing.remove(id);
-                moves.push((*id, t.found.path.clone()));
-                false
-            }
-            _ => true,
+    todo.retain(|t| match pairs.get(&t.found.path) {
+        Some(id) if t.old.is_none() => {
+            missing.remove(id);
+            moves.push((*id, t.found.path.clone()));
+            false
         }
+        _ => true,
     });
     moves
+}
+
+/// なくなった画像と新しいファイルのうち、サイズと更新時刻（ナノ秒）が一致する組を、移動・改名とみなす。
+/// 候補が2つ以上あれば決めつけない。
+pub(crate) fn pair_moves(gone: &[(ImageId, &Image)], new: &[&Found]) -> HashMap<PathBuf, ImageId> {
+    let mut pairs = pair_by(gone, new, |_| None);
+    // Windows では、続けて作ったファイルの更新時刻が重なることがある。
+    // フォルダごと移動されたときに全部を別の画像とみなさないよう、ファイル名でも見分ける
+    if cfg!(windows) {
+        let taken: HashSet<ImageId> = pairs.values().copied().collect();
+        let gone: Vec<_> = gone.iter().filter(|(id, _)| !taken.contains(id)).copied().collect();
+        let new: Vec<_> = new.iter().filter(|f| !pairs.contains_key(&f.path)).copied().collect();
+        pairs.extend(pair_by(&gone, &new, |p| p.file_name().map(ToOwned::to_owned)));
+    }
+    pairs
+}
+
+/// サイズと更新時刻と `extra` が同じものが、両方に1つずつだけある組。
+fn pair_by(
+    gone: &[(ImageId, &Image)],
+    new: &[&Found],
+    extra: impl Fn(&Path) -> Option<OsString>,
+) -> HashMap<PathBuf, ImageId> {
+    let mut groups: HashMap<_, (Vec<ImageId>, Vec<&Path>)> = HashMap::new();
+    for (id, i) in gone {
+        let key = (i.size, i.mtime, extra(&i.path));
+        groups.entry(key).or_default().0.push(*id);
+    }
+    for f in new {
+        let key = (f.size, f.mtime, extra(&f.path));
+        groups.entry(key).or_default().1.push(&f.path);
+    }
+    groups
+        .into_values()
+        .filter_map(|(gone, new)| match (&gone[..], &new[..]) {
+            ([id], [path]) => Some((path.to_path_buf(), *id)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// 新しい画像の表示名を決める。元の名前のまま使えるものを先に確保し、残りに番号を付ける。
