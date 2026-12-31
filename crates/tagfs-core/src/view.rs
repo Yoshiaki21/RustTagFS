@@ -57,6 +57,11 @@ impl Node {
             Self::Upload(_) => Self::Root,
         }
     }
+
+    /// 消せるものか。`タグあり`・`タグなし`・ルートは消せない。
+    pub fn is_removable(self) -> bool {
+        !matches!(self, Self::Root | Self::Tagged | Self::Folder(FolderId::Untagged))
+    }
 }
 
 const IMAGE_BITS: u32 = 38;

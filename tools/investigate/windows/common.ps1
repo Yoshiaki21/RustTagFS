@@ -7,9 +7,33 @@ $Probe = Join-Path $Repo 'target\debug\examples\probe.exe'
 if (-not $Drive) { $Drive = 'R:' }
 $Shell = New-Object -ComObject Shell.Application
 
-# シナリオごとに、種から作り直したドライブを立てる
+# 実物の元フォルダを、種から作る。a.png には 風景 と 海 の両方を付ける
+function New-Source([string]$Work, [string]$To) {
+    New-Item -ItemType Directory -Force $To | Out-Null
+    Copy-Item "$Work\seed\タグあり\風景\*", "$Work\seed\タグなし\*" $To
+    $argfile = "$To.args"
+    [IO.File]::WriteAllLines($argfile, [string[]]@('-charset', 'filename=utf8', '-overwrite_original', '-q', '-XMP-dc:Subject+=海', "$To\a.png"), (New-Object System.Text.UTF8Encoding $false))
+    & (Get-Command exiftool).Source '-@' $argfile
+    if ($LASTEXITCODE -ne 0) { throw 'exiftool に失敗' }
+}
+
+# シナリオごとに、種から作り直したドライブを立てる。-Real のときは実物をマウントし、記録には画面の文言と結果だけを残す
 function Start-Probe([string]$Work, [string]$Name, [string[]]$Options = @()) {
     Stop-Probe
+    if ($Real) {
+        $dir = Join-Path $Work "real\$Name"
+        if (Test-Path -LiteralPath $dir) { throw "既にある: $dir" }
+        New-Source $Work "$dir\src"
+        $script:Log = "$dir\operation.log"
+        [IO.File]::WriteAllText($script:Log, '')
+        $info = New-Object Diagnostics.ProcessStartInfo (Join-Path $Repo 'target\release\rusttagfs.exe'), "mount `"$dir\src`" $Drive"
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.EnvironmentVariables['APPDATA'] = $info.EnvironmentVariables['LOCALAPPDATA'] = $dir
+        $script:ProbeProcess = [Diagnostics.Process]::Start($info)
+        Wait-Until { [IO.Directory]::Exists("$Drive\タグあり") } 10 'マウントされない'
+        return
+    }
     $log = Join-Path $Work "logs\$Name.log"
     Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
     $script:ProbeProcess = Start-Process -FilePath $Probe -PassThru -WindowStyle Hidden `
@@ -26,6 +50,18 @@ function Stop-Probe {
     }
 }
 
+# 実物の仮想フォルダの中身を記録する
+function Show-Tree {
+    if (-not $Real) { return }
+    foreach ($d in @([IO.Directory]::GetDirectories("$Drive\タグあり")) + "$Drive\タグなし") {
+        Mark "結果 $($d.Substring(3)): $(([IO.Directory]::GetFiles($d) | Split-Path -Leaf) -join ', ')"
+    }
+    $src = Join-Path (Split-Path $script:Log) 'src'
+    Mark "結果 元フォルダ: $(([IO.Directory]::GetFiles($src) | Split-Path -Leaf) -join ', ')"
+    $trash = @(Get-ChildItem -Recurse -File "$src\.trash" -ErrorAction SilentlyContinue)
+    Mark "結果 .trash: $(($trash | ForEach-Object { $_.Name -replace '^[0-9a-f]{32}_' }) -join ', ')"
+}
+
 # 台本を複数のプロセスに分けて同時に動かす。それぞれ別のドライブ文字を使うので、記録は混ざらない
 #   $Run は台本の回（"変種|シナリオ" の列）。空いているドライブ文字へ順に割り振る
 function Start-Parallel([string]$Script, [string]$Work, [string[]]$Run, [int]$Max = 12) {
@@ -38,7 +74,8 @@ function Start-Parallel([string]$Script, [string]$Work, [string[]]$Run, [int]$Ma
         $out = Join-Path $Work "logs\worker-$($letters[$i]).txt"
         $p = Start-Process powershell -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError "$out.err" -ArgumentList @(
             '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $Script + '"'), ('"' + $Work + '"'),
-            '-Drive', "$($letters[$i]):", '-Run', ('"' + ($mine -join ';') + '"'))
+            '-Drive', "$($letters[$i]):", '-Run', ('"' + ($mine -join ';') + '"')
+            if ($Real) { '-Real' })
         [void]$p.Handle   # 終了コードを後で読むため
         @{ P = $p; Out = $out }
     }

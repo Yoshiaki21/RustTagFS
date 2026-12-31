@@ -91,6 +91,7 @@
 | Windows 版の指示書（Windows ではほかの文書より優先） | `docs/指示書-windows.md` |
 | エクスプローラー・IrfanView が出す呼び出し、共通部分が Windows でつまずく点 | `docs/windows調査.md` |
 | 呼び出しを記録する調査用の仮想ドライブ / それを操作する台本 | `crates/tagfs-winfsp/examples/probe.rs`、`tools/investigate/windows/` |
+| 実物をマウントして、エクスプローラーと IrfanView の操作を確かめる（`-Real`） | `tools/investigate/windows/{explorer,irfanview}.ps1` |
 | 実物をマウントして、エクスプローラーのサムネイルと IrfanView の表示を確かめる | `tools/investigate/windows/mounted.ps1` |
 | 現行版の仕様を確認する（読むだけ） | `/home/lucifar/GitHub/TagFS/` |
 
@@ -136,7 +137,7 @@
 速度
 - `getattr` / `lookup` / `readdir` はメモリの索引だけで答える。ロック中にファイルやDBを触らない
 - inode は「フォルダ × 画像」ごとに別番号（同じだと rename をカーネルが無視する）
-- Windows では開くだけならファイルに触らず、最初に読むときに開く（エクスプローラーが何百回も開くため）。書き込み待ちの画像だけは、大きさを合わせるため先に開く
+- Windows では開くだけならファイルに触らず、最初に読むときに開く（エクスプローラーが何百回も開くため）。書き込み待ちの画像だけは、大きさを合わせるため先に開く。ほかの画像は、読む前から書き換えを止めておく（`mark_open`）
 - 変更がなければ、2回目以降の起動で画像の中身を読まない
 
 タグの保存
@@ -190,6 +191,8 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 - 画像とタグの番号は inode に使うので使い回さない（DBは `AUTOINCREMENT`）
 - 元フォルダの画像が0枚になったら、ドライブ未接続とみなして起動しない（DBの記録を守るため）。読めない場所があるときも記録を消さない
 - Windows で画像を差し替えるときは `tagfs_meta::replace` を使う。`tempfile` の `persist` は、誰かが開いているだけで失敗する。読み取り専用の画像は `fs::rename` でも差し替えられない
+- Windows で操作を断るときは、必ずアクセス拒否を返す。ほかのエラーで `タグあり` の削除を断ると、エクスプローラーが中のタグフォルダを1つずつ消す
+- Windows で画像やタグを消すのは、`cleanup` に Delete の印があるときだけ（移動や改名でも、削除の権限で開かれるため）
 - Windows では、日時の変更と fsync に書き込み用のハンドルがいる。読み取り専用で開くと拒否される
 - Windows の内部のパスは、正規化した `\\?\` 付きのまま使う（260文字を超えるパスのため）。画面とログに出すときだけ `paths::plain` で外す
 - `.ps1` は BOM 付き UTF-8 で保存する（Windows PowerShell 5.1 が日本語を読み違えるため）。変数名は大文字小文字を区別しない

@@ -162,13 +162,26 @@ impl Library {
 
     /// タグフォルダを消す。中の画像からはタグが外れるだけで、画像は残る。
     pub fn remove_folder(&self, parent: Node, name: &str) -> Result<()> {
-        let id = match self.find(parent, name)? {
-            Node::Folder(FolderId::Tag(id)) => id,
-            Node::Image(..) | Node::Upload(_) => return Err(OpError::NotFolder),
-            _ => return Err(OpError::Denied),
-        };
+        match self.find(parent, name)? {
+            Node::Folder(FolderId::Tag(id)) => self.remove_tag(id),
+            Node::Image(..) | Node::Upload(_) => Err(OpError::NotFolder),
+            _ => Err(OpError::Denied),
+        }
+    }
+
+    /// 名前ではなく、開いたときに覚えたもので指定する削除。`Node::is_removable` が偽なら拒否する。
+    pub fn remove_node(&self, node: Node) -> Result<()> {
+        match self.resolve(node) {
+            Node::Folder(FolderId::Tag(id)) => self.remove_tag(id),
+            Node::Upload(id) => self.remove_upload(id).map(|_| ()),
+            node => self.remove_image(node),
+        }
+    }
+
+    fn remove_tag(&self, id: TagId) -> Result<()> {
         let mut db = self.db();
         let changes = self.tag_changes(id, |i| i.tags.retain(|t| *t != id))?;
+        let name = self.index().tag_name(id).cloned().unwrap_or_default();
         info!(target: "operation", "タグを消します: {name}（{} 枚）", changes.len());
         self.apply(&mut db, changes, |tx| tx.remove_tag(id))?;
         self.index_mut().remove_tag(id);
@@ -293,6 +306,16 @@ impl Library {
                 node => break node,
             }
         };
+        self.rename_found(source, Some(name), to, new_name)
+    }
+
+    /// 名前ではなく、開いたときに覚えたもので指定する移動と改名。
+    pub fn rename_node(&self, source: Node, to: Node, new_name: &str) -> Result<()> {
+        self.rename_found(source, None, to, new_name)
+    }
+
+    /// `name` は、書かれた元の名前。
+    fn rename_found(&self, source: Node, name: Option<&str>, to: Node, new_name: &str) -> Result<()> {
         match source {
             Node::Folder(FolderId::Tag(id)) if to == Node::Tagged => self.rename_folder(id, new_name),
             node @ Node::Image(source, id) => {
@@ -310,7 +333,7 @@ impl Library {
                     .image(id)
                     .map(|i| i.name.clone())
                     .ok_or(OpError::NotFound)?;
-                let new_name = if name == new_name { &*real } else { new_name };
+                let new_name = if name == Some(new_name) { &*real } else { new_name };
                 let name = &*real;
                 if name == new_name {
                     let mut db = self.db();
@@ -363,7 +386,8 @@ impl Library {
         if extension(new_name) != extension(&old.name) || Format::from_extension(new_name).is_none() {
             return Err(OpError::Denied);
         }
-        if self.index().image_named(new_name).is_some() {
+        // Windows では、大文字小文字だけの変更で自分自身が見つかる
+        if self.index().image_named(new_name).is_some_and(|other| other != id) {
             return Err(OpError::Exists);
         }
         let mut change = self.move_change(node, source, target)?.unwrap_or_else(|| Change {
@@ -373,7 +397,11 @@ impl Library {
         });
         // 元フォルダに同じ名前のファイルがあれば、実体の名前にだけ番号を付ける
         let dir = old.path.parent().unwrap_or(Path::new(""));
-        let real = names::unique(new_name, |n| self.root().join(dir).join(n).symlink_metadata().is_ok());
+        let own = old.path.file_name().unwrap_or_default().to_string_lossy();
+        let real = names::unique(new_name, |n| {
+            let same = cfg!(windows) && names::fold(n) == names::fold(&own);
+            !same && self.root().join(dir).join(n).symlink_metadata().is_ok()
+        });
         change.new.path = dir.join(real);
         change.new.name = new_name.into();
         let (a, b) = (self.root().join(&old.path), self.root().join(&change.new.path));

@@ -198,6 +198,18 @@ struct ImageFile {
     unchanged: bool,
 }
 
+/// 画像が開かれている印。持っている間、この画像は裏で書き換えられない。
+pub struct OpenMark {
+    library: Arc<Library>,
+    id: ImageId,
+}
+
+impl Drop for OpenMark {
+    fn drop(&mut self) {
+        self.library.queue.closed(self.id);
+    }
+}
+
 impl Drop for ImageFile {
     fn drop(&mut self) {
         self.library.queue.closed(self.id);
@@ -562,6 +574,20 @@ impl Library {
         u.state().handles -= 1;
         self.settle(&u);
         result
+    }
+
+    /// ファイルには触らずに、開いている印だけを付ける。書き込み待ちなら付けないので、`open_file` で開くこと。
+    pub fn mark_open(self: &Arc<Self>, node: Node) -> Option<OpenMark> {
+        let Node::Image(_, id) = node else { return None };
+        let _lock = self.queue.lock(id);
+        if self.queue.is_waiting(id) {
+            return None;
+        }
+        self.queue.opened(id);
+        Some(OpenMark {
+            library: self.clone(),
+            id,
+        })
     }
 
     /// 画像を開く。書き込み待ちなら、先に書き終える。

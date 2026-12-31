@@ -1,8 +1,9 @@
 ﻿# エクスプローラーと同じシェルの処理で操作し、調査用ドライブへの呼び出しを記録する
 #   explorer.ps1 <作業フォルダ（seed.ps1 で作ったもの）> [-Only シナリオ名,...]
 # 記録は <作業フォルダ>\logs\<シナリオ>,<変種>.log。要約は summary.ps1 で見る
+# -Real は、調査用ドライブの代わりに実物をマウントし、<作業フォルダ>\real\ に画面の文言と結果を残す
 # 全シナリオを、別々のドライブ文字で同時に動かす。-Drive と -Run は、分けて起動した側が使う
-param([Parameter(Mandatory)][string]$Work, [string[]]$Only = @(), [string]$Drive, [string]$Run)
+param([Parameter(Mandatory)][string]$Work, [string[]]$Only = @(), [string]$Drive, [string]$Run, [switch]$Real)
 . "$PSScriptRoot\common.ps1"
 
 $R = $Drive
@@ -49,6 +50,21 @@ $scenarios = [ordered]@{
         Copy-Paste "$R\タグあり\海\a.png" "$R\タグあり\風景" 'cut'; Wait-Until { -not (Test-Path "$R\タグあり\海\a.png") } 20 '移動'
     }
     '改名' = { Rename-Item2 "$R\タグあり\風景\b.jpg" 'b2.jpg'; Wait-Until { Test-Path "$R\タグあり\風景\b2.jpg" } 10 '改名' }
+    '既にある名前へ改名' = {
+        Copy-Paste "$R\タグなし\d.png" "$R\タグあり\風景" 'cut'; Wait-Until { -not (Test-Path "$R\タグなし\d.png") } 20 '移動'; Wait-Async
+        Rename-Item2 "$R\タグあり\風景\a.png" 'd.png'; Wait-Async 8
+    }
+    # 仮想フォルダでは、名前は全体で一意。見えていない画像とも重なる
+    'ほかのフォルダにある名前へ改名' = { Rename-Item2 "$R\タグあり\風景\a.png" 'd.png'; Wait-Async 8 }
+    '固定のフォルダの改名' = { Rename-Item2 "$R\タグなし" 'x'; Wait-Async 8 }
+    '固定のフォルダの削除' = { Delete-Item "$R\タグあり"; Wait-Async 8 }
+    '固定のフォルダの削除（タグなし）' = { Delete-Item "$R\タグなし"; Wait-Async 8 }
+    '固定のフォルダを外へ移動' = { New-Item -ItemType Directory -Force $Away | Out-Null; Copy-Paste "$R\タグなし" $Away 'cut'; Wait-Async 8 }
+    '全体を外へ移動' = { New-Item -ItemType Directory -Force $Away | Out-Null; Copy-Paste "$R\タグあり" $Away 'cut'; Wait-Async 8 }
+    'タグフォルダをタグなしへ移動' = { Copy-Paste "$R\タグあり\海" "$R\タグなし" 'cut'; Wait-Async 8 }
+    'タグフォルダをタグフォルダへ移動' = { Copy-Paste "$R\タグあり\海" "$R\タグあり\風景" 'cut'; Wait-Async 8 }
+    'タグフォルダを外へ移動' = { New-Item -ItemType Directory -Force $Away | Out-Null; Copy-Paste "$R\タグあり\海" $Away 'cut'; Wait-Async 8 }
+    'ルートへのフォルダの作成' = { $Shell.NameSpace("$R\").NewFolder('山'); Wait-Async 8 }
     '拡張子の変更' = { Rename-Item2 "$R\タグあり\風景\b.jpg" 'b.png'; Wait-Until { Test-Path "$R\タグあり\風景\b.png" } 10 '改名' }
     'フォルダの改名' = { Rename-Item2 "$R\タグあり\海" '海2'; Wait-Until { Test-Path "$R\タグあり\海2" } 10 '改名' }
     'フォルダの作成' = { $Shell.NameSpace("$R\タグあり").NewFolder('山'); Wait-Until { Test-Path "$R\タグあり\山" } 10 '作成' }
@@ -86,6 +102,7 @@ $variants = [ordered]@{
     # 中身のあるフォルダの削除を受け付ける
     'tree' = @('--remove-tree')
 }
+if ($Real) { $variants = [ordered]@{ 'plain' = @() } }
 # 変種ごとに、意味のあるシナリオだけを動かす
 $limited = @{ tree = @('ごみ箱へ（フォルダ）', '完全に削除（フォルダ）') }
 
@@ -107,6 +124,6 @@ try {
         $script:Answer = $null
         Settle; Mark "開始 $name"
         try { & $scenarios[$name]; Wait-Async } catch { Mark "失敗: $_"; try { Wait-Async 5 } catch {} }
-        Settle; Mark "終了 $name"
+        Settle; Show-Tree; Mark "終了 $name"
     }
 } finally { Stop-Probe }

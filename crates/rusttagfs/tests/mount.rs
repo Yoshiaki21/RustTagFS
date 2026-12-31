@@ -181,8 +181,6 @@ fn 書き戻しを待っている画像も正しい大きさで読める() {
 
 #[cfg(windows)]
 mod windows_only {
-    use std::os::windows::fs::OpenOptionsExt;
-
     use super::*;
 
     /// 開いているものの、ドライブ名を除いたパス。ドライブ名を含むパスは、管理者の権限でマウントしないと答えられない。
@@ -225,27 +223,15 @@ mod windows_only {
     }
 
     #[test]
-    fn 変更は受け付けない() {
+    fn 画像への書き込みは受け付けない() {
         let mut e = Env::new();
         let data = png(8, 8, 1, 100, &[png_xmp(&xmp(&["海"], true, ""), false)]);
         e.write("a.png", &data);
         e.mount();
         let a = e.mnt("タグあり/海/a.png");
-        assert!(fs::remove_file(&a).is_err());
         assert!(fs::write(&a, b"x").is_err());
         assert!(fs::write(e.mnt("タグなし/b.png"), &data).is_err());
         assert!(fs::write(e.mnt("b.png"), &data).is_err());
-        assert!(fs::create_dir(e.mnt("タグあり/山")).is_err());
-        assert!(fs::rename(&a, e.mnt("タグなし/a.png")).is_err());
-        assert!(fs::remove_dir_all(e.mnt("タグあり/海")).is_err());
-        // 閉じたら消すように頼んで開いても、消えない
-        const DELETE: u32 = 0x0001_0000;
-        const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-        let opened = File::options()
-            .access_mode(DELETE)
-            .custom_flags(DELETE_ON_CLOSE)
-            .open(&a);
-        drop(opened);
         assert_eq!(fs::read(&a).unwrap(), data);
         e.stop("");
         assert_eq!(fs::read(e.src("a.png")).unwrap(), data);

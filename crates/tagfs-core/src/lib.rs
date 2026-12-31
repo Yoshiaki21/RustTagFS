@@ -22,7 +22,7 @@ pub use queue::Writers;
 pub use scan::is_target;
 pub use similar::{Compared, Known, Looks, pair};
 pub use tags::{TagError, TagName};
-pub use upload::OpenFile;
+pub use upload::{OpenFile, OpenMark};
 pub use view::{Attr, Entry, FolderId, Node, TAGGED, UNTAGGED};
 pub use watch::Watcher;
 

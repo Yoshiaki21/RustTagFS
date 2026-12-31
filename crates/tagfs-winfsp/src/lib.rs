@@ -58,7 +58,8 @@ impl Mounted {
             .case_preserved_names(true)
             .unicode_on_disk(true)
             .persistent_acls(true)
-            .read_only_volume(true)
+            // 閉じるたびには呼ばせない。消すときには必ず呼ばれる
+            .post_cleanup_when_modified_only(true)
             // 名前を指定した検索では、フォルダ全体の一覧を作らない
             .pass_query_directory_filename(true)
             .filesystem_name("RustTagFS");

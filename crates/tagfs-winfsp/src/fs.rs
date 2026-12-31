@@ -2,25 +2,25 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tagfs_core::{Attr, Library, Node, OpError, OpenFile};
+use tagfs_core::{Attr, FolderId, Library, Node, OpError, OpenFile, OpenMark};
 use tracing::error;
 use windows::Win32::Foundation::{
     HLOCAL, LocalFree, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
-    STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_UNEXPECTED_IO_ERROR,
+    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_UNEXPECTED_IO_ERROR,
 };
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{GetSecurityDescriptorLength, PSECURITY_DESCRIPTOR};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, PCWSTR, w};
 use winfsp::filesystem::{
     DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, ModificationDescriptor, OpenFileInfo,
     VolumeInfo, WideNameInfo,
 };
-use winfsp::{FspError, U16CStr};
+use winfsp::{FspError, U16CStr, U16CString};
 
 type Result<T> = winfsp::Result<T>;
 
@@ -29,6 +29,9 @@ const DIRECTORY: u32 = 0x10;
 const ARCHIVE: u32 = 0x20;
 const FILE_READ_DATA: u32 = 1;
 const FILE_DIRECTORY_FILE: u32 = 1;
+const FILE_DELETE_ON_CLOSE: u32 = 0x1000;
+/// `cleanup` に付く、消すという印
+const CLEANUP_DELETE: u32 = 1;
 /// 1601年から1970年まで（100ナノ秒単位）
 const EPOCH: i64 = 116_444_736_000_000_000;
 
@@ -39,26 +42,63 @@ unsafe extern "C" {
 
 pub(crate) struct TagFs {
     library: Arc<Library>,
-    security: Vec<u8>,
+    /// フォルダと画像のアクセス権
+    security: [Vec<u8>; 2],
     started: u64,
     failed: Box<dyn Fn() + Send + Sync>,
 }
 
 /// 開いたファイルかフォルダ。
 pub(crate) struct Handle {
-    node: Node,
+    /// 移動すると変わる
+    node: Mutex<Node>,
     process: u32,
-    /// 最初に読むときに開く。エクスプローラーは、中身を読まずに何百回も開くため
-    file: Mutex<Option<Arc<OpenFile>>>,
+    open: Mutex<Open>,
     dir: DirBuffer,
+}
+
+/// 開いた画像の状態。
+#[derive(Default)]
+struct Open {
+    /// 答えた大きさと中身が食い違わないよう、読む前から書き換えを止めておく
+    _mark: Option<OpenMark>,
+    /// 最初に読むときに開く。エクスプローラーは、中身を読まずに何百回も開くため
+    file: Option<Arc<OpenFile>>,
+}
+
+impl Handle {
+    /// 開く要求に応答している間に呼ぶこと。
+    fn new(node: Node) -> Self {
+        Self {
+            node: Mutex::new(node),
+            // SAFETY: 引数のない、値を返すだけの呼び出し
+            process: unsafe { FspFileSystemOperationProcessIdF() },
+            open: Mutex::default(),
+            dir: DirBuffer::new(),
+        }
+    }
+
+    fn node(&self) -> Node {
+        *lock(&self.node)
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_file(node: Node) -> bool {
+    matches!(node, Node::Image(..) | Node::Upload(_))
 }
 
 fn err<T>(status: NTSTATUS) -> Result<T> {
     Err(status.into())
 }
 
+/// 断るときは、必ずアクセス拒否にする。`タグあり` の削除をほかのエラーで断ると、エクスプローラーは
+/// 中のタグフォルダを1つずつ消し始め、全画像のタグが外れる。
 fn denied<T>() -> Result<T> {
-    err(STATUS_MEDIA_WRITE_PROTECTED)
+    err(STATUS_ACCESS_DENIED)
 }
 
 fn status(what: &str, e: OpError) -> FspError {
@@ -90,7 +130,11 @@ impl TagFs {
     pub fn new(library: Arc<Library>, failed: Box<dyn Fn() + Send + Sync>) -> io::Result<Self> {
         Ok(Self {
             library,
-            security: security()?,
+            security: [
+                security(w!("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)"))?,
+                // 画像への書き込み（FILE_WRITE_DATA と FILE_APPEND_DATA）は段階5で作る
+                security(w!("O:BAG:BAD:P(A;;0x1F01F9;;;SY)(A;;0x1F01F9;;;BA)(A;;0x1F01F9;;;WD)"))?,
+            ],
             started: time(SystemTime::now()),
             failed,
         })
@@ -123,11 +167,23 @@ impl TagFs {
         Ok((node, real))
     }
 
+    /// 作る・移動する先の、親フォルダと名前。
+    fn target(&self, path: &U16CStr) -> Result<(Node, String)> {
+        let Ok(path) = path.to_string() else {
+            return err(STATUS_OBJECT_NAME_INVALID);
+        };
+        let (parent, name) = path.rsplit_once('\\').unwrap_or(("", &path));
+        match self.find(&U16CString::from_str_truncate(parent)) {
+            Ok((node, _)) => Ok((node, name.to_owned())),
+            Err(_) => err(STATUS_OBJECT_PATH_NOT_FOUND),
+        }
+    }
+
     /// 一覧に出る名前。
     fn name(&self, node: Node) -> Option<Arc<str>> {
         let index = self.library.index();
         match node {
-            Node::Folder(tagfs_core::FolderId::Tag(t)) => index.tag_name(t).cloned(),
+            Node::Folder(FolderId::Tag(t)) => index.tag_name(t).cloned(),
             Node::Image(_, id) => index.image(id).map(|i| i.name.clone()),
             _ => None,
         }
@@ -155,26 +211,27 @@ impl TagFs {
         Ok(())
     }
 
-    fn copy_security(&self, to: Option<&mut [c_void]>) -> u64 {
+    fn copy_security(&self, node: Node, to: Option<&mut [c_void]>) -> u64 {
+        let from = &self.security[usize::from(is_file(node))];
         if let Some(to) = to {
-            let len = to.len().min(self.security.len());
+            let len = to.len().min(from.len());
             // SAFETY: 長さは両方の範囲に収めてある。渡された領域は自分のものと重ならない
-            unsafe { std::ptr::copy_nonoverlapping(self.security.as_ptr(), to.as_mut_ptr().cast(), len) };
+            unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.as_mut_ptr().cast(), len) };
         }
-        self.security.len() as u64
+        from.len() as u64
     }
 
     /// 開いた元の画像。まだなら開く。
     fn file(&self, h: &Handle) -> Result<Arc<OpenFile>> {
-        let mut slot = h.file.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(f) = &*slot {
+        let mut open = lock(&h.open);
+        if let Some(f) = &open.file {
             return Ok(f.clone());
         }
         let f = self
             .library
-            .open_file(h.node, false, h.process)
+            .open_file(h.node(), false, h.process)
             .map_err(|e| status("画像を開く処理", e))?;
-        Ok(slot.insert(Arc::new(f)).clone())
+        Ok(open.file.insert(Arc::new(f)).clone())
     }
 }
 
@@ -188,13 +245,10 @@ impl FileSystemContext for TagFs {
         _resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
         let (node, _) = self.find(file_name)?;
-        let attributes = match node {
-            Node::Image(..) | Node::Upload(_) => ARCHIVE,
-            _ => DIRECTORY,
-        };
+        let attributes = if is_file(node) { ARCHIVE } else { DIRECTORY };
         Ok(FileSecurity {
             reparse: false,
-            sz_security_descriptor: self.copy_security(security_descriptor),
+            sz_security_descriptor: self.copy_security(node, security_descriptor),
             attributes,
         })
     }
@@ -207,20 +261,21 @@ impl FileSystemContext for TagFs {
         file_info: &mut OpenFileInfo,
     ) -> Result<Handle> {
         let (node, real) = self.find(file_name)?;
-        let is_file = matches!(node, Node::Image(..) | Node::Upload(_));
-        if is_file && create_options & FILE_DIRECTORY_FILE != 0 {
+        if is_file(node) && create_options & FILE_DIRECTORY_FILE != 0 {
             return err(STATUS_NOT_A_DIRECTORY);
         }
-        let h = Handle {
-            node,
-            // SAFETY: 開く要求に応答している間だけ呼んでよい。今がその間である
-            process: unsafe { FspFileSystemOperationProcessIdF() },
-            file: Mutex::new(None),
-            dir: DirBuffer::new(),
-        };
-        // 書き込み待ちの画像は、開くときに書き終えて大きさが変わる。答える大きさと中身を合わせるため、先に開く
-        if is_file && granted_access & FILE_READ_DATA != 0 && self.library.is_volatile(node) {
-            self.file(&h)?;
+        // 閉じるときにはエラーを返せないので、消せないものはここで断る
+        if create_options & FILE_DELETE_ON_CLOSE != 0 && !node.is_removable() {
+            return denied();
+        }
+        let h = Handle::new(node);
+        if is_file(node) && granted_access & FILE_READ_DATA != 0 {
+            let mark = self.library.mark_open(node);
+            // 書き込み待ちの画像は、書き終えると大きさが変わる。答える大きさと中身を合わせるため、先に開く
+            if mark.is_none() {
+                self.file(&h)?;
+            }
+            lock(&h.open)._mark = mark;
         }
         self.fill(node, file_info.as_mut())?;
         let real: Vec<u16> = real.encode_utf16().collect();
@@ -231,11 +286,11 @@ impl FileSystemContext for TagFs {
     fn close(&self, _context: Handle) {}
 
     fn get_file_info(&self, context: &Handle, file_info: &mut FileInfo) -> Result<()> {
-        self.fill(context.node, file_info)
+        self.fill(context.node(), file_info)
     }
 
-    fn get_security(&self, _context: &Handle, security_descriptor: Option<&mut [c_void]>) -> Result<u64> {
-        Ok(self.copy_security(security_descriptor))
+    fn get_security(&self, context: &Handle, security_descriptor: Option<&mut [c_void]>) -> Result<u64> {
+        Ok(self.copy_security(context.node(), security_descriptor))
     }
 
     fn read_directory(
@@ -246,13 +301,14 @@ impl FileSystemContext for TagFs {
         buffer: &mut [u8],
     ) -> Result<u32> {
         if marker.is_none() {
-            let Some(entries) = self.library.list(context.node) else {
+            let here = context.node();
+            let Some(entries) = self.library.list(here) else {
                 return err(STATUS_NOT_A_DIRECTORY);
             };
             let lock = context.dir.acquire(true, None)?;
             let mut out: DirInfo = DirInfo::new();
-            if context.node != Node::Root {
-                for (name, node) in [(".", context.node), ("..", context.node.parent())] {
+            if here != Node::Root {
+                for (name, node) in [(".", here), ("..", here.parent())] {
                     out.reset();
                     self.fill(node, out.file_info_mut())?;
                     out.set_name(name)?;
@@ -275,7 +331,7 @@ impl FileSystemContext for TagFs {
         let found = file_name
             .to_string()
             .ok()
-            .and_then(|n| Some((self.library.lookup(context.node, &n)?, n)));
+            .and_then(|n| Some((self.library.lookup(context.node(), &n)?, n)));
         let Some((node, name)) = found else {
             return err(STATUS_OBJECT_NAME_NOT_FOUND);
         };
@@ -286,7 +342,7 @@ impl FileSystemContext for TagFs {
     }
 
     fn read(&self, context: &Handle, buffer: &mut [u8], offset: u64) -> Result<u32> {
-        if !matches!(context.node, Node::Image(..) | Node::Upload(_)) {
+        if !is_file(context.node()) {
             return err(STATUS_FILE_IS_A_DIRECTORY);
         }
         let n = self.file(context)?.read_at(buffer, offset).inspect_err(|e| {
@@ -318,25 +374,111 @@ impl FileSystemContext for TagFs {
         }
     }
 
-    // 段階3では読み取り専用なので、変更は受け付けない
+    // 画像への書き込みは段階5で作る。それまでは受け付けない
 
     fn flush(&self, context: Option<&Handle>, file_info: &mut FileInfo) -> Result<()> {
-        context.map_or(Ok(()), |h| self.fill(h.node, file_info))
+        context.map_or(Ok(()), |h| self.fill(h.node(), file_info))
+    }
+
+    fn rename(&self, context: &Handle, _from: &U16CStr, to: &U16CStr, replace_if_exists: bool) -> Result<()> {
+        let (parent, name) = self.target(to)?;
+        // 元の名前は大文字で渡されるので、開いたときに覚えたもので特定する
+        let mut node = lock(&context.node);
+        match self.library.rename_node(*node, parent, &name) {
+            Ok(()) => {
+                if let (Node::Image(_, id), Node::Folder(f)) = (*node, parent) {
+                    *node = Node::Image(f, id);
+                }
+                Ok(())
+            }
+            // 「置き換える」を選ばれても、別の画像は消さない。もう一度尋ねさせないよう、別のエラーにする
+            Err(OpError::Exists) if replace_if_exists => denied(),
+            Err(e) => Err(status("移動か改名", e)),
+        }
+    }
+
+    fn set_delete(&self, context: &Handle, _file_name: &U16CStr, delete_file: bool) -> Result<()> {
+        match delete_file && !context.node().is_removable() {
+            true => denied(),
+            false => Ok(()),
+        }
+    }
+
+    /// 消すのは、消すという印があるときだけ。移動や改名でも、消せる権限で開いて閉じるだけの呼び出しが来る。
+    fn cleanup(&self, context: &Handle, _file_name: Option<&U16CStr>, flags: u32) {
+        if flags & CLEANUP_DELETE == 0 {
+            return;
+        }
+        // 自分が開いたままだと、最新のタグを書けない
+        *lock(&context.open) = Open::default();
+        if let Err(e) = self.library.remove_node(context.node()) {
+            error!("削除に失敗しました: {e}");
+        }
+    }
+
+    fn set_basic_info(
+        &self,
+        context: &Handle,
+        _file_attributes: u32,
+        _creation_time: u64,
+        _last_access_time: u64,
+        last_write_time: u64,
+        _last_change_time: u64,
+        file_info: &mut FileInfo,
+    ) -> Result<()> {
+        let node = context.node();
+        // 更新日時のほかは持っていないので、受け付けるだけにする
+        if is_file(node) && last_write_time != 0 {
+            self.fill(node, file_info)?;
+            // 100ナノ秒より細かい違いで、日時が変わったとみなさない
+            if file_info.last_write_time != last_write_time {
+                let nanos = (last_write_time as i64).saturating_sub(EPOCH).saturating_mul(100);
+                self.library
+                    .set_time(node, nanos)
+                    .map_err(|e| status("日時の変更", e))?;
+            }
+        }
+        self.fill(node, file_info)
+    }
+
+    /// アクセス権は持っていないので、受け付けるだけにする。
+    fn set_security(
+        &self,
+        _context: &Handle,
+        _security_information: u32,
+        _modification_descriptor: ModificationDescriptor,
+    ) -> Result<()> {
+        Ok(())
     }
 
     fn create(
         &self,
-        _file_name: &U16CStr,
-        _create_options: u32,
+        file_name: &U16CStr,
+        create_options: u32,
         _granted_access: u32,
         _file_attributes: u32,
         _security_descriptor: Option<&[c_void]>,
         _allocation_size: u64,
         _extra_buffer: Option<&[u8]>,
         _extra_buffer_is_reparse_point: bool,
-        _file_info: &mut OpenFileInfo,
+        file_info: &mut OpenFileInfo,
     ) -> Result<Handle> {
-        denied()
+        let (parent, name) = self.target(file_name)?;
+        // エクスプローラーは、あるフォルダも作ろうとする。衝突と答えれば先へ進む
+        if self.library.lookup(parent, &name).is_some() {
+            return err(STATUS_OBJECT_NAME_COLLISION);
+        }
+        if create_options & FILE_DIRECTORY_FILE == 0 {
+            return denied();
+        }
+        let node = self
+            .library
+            .create_folder(parent, &name)
+            .map_err(|e| status("フォルダの作成", e))?;
+        self.fill(node, file_info.as_mut())?;
+        let real = format!("\\{}\\{}", tagfs_core::TAGGED, self.name(node).unwrap_or_default());
+        file_info.set_normalized_name(&real.encode_utf16().collect::<Vec<_>>(), None);
+        Ok(Handle::new(node))
     }
 
     fn overwrite(
@@ -363,14 +505,6 @@ impl FileSystemContext for TagFs {
         denied()
     }
 
-    fn rename(&self, _context: &Handle, _from: &U16CStr, _to: &U16CStr, _replace_if_exists: bool) -> Result<()> {
-        denied()
-    }
-
-    fn set_delete(&self, _context: &Handle, _file_name: &U16CStr, _delete_file: bool) -> Result<()> {
-        denied()
-    }
-
     fn set_file_size(
         &self,
         _context: &Handle,
@@ -380,41 +514,14 @@ impl FileSystemContext for TagFs {
     ) -> Result<()> {
         denied()
     }
-
-    fn set_basic_info(
-        &self,
-        _context: &Handle,
-        _file_attributes: u32,
-        _creation_time: u64,
-        _last_access_time: u64,
-        _last_write_time: u64,
-        _last_change_time: u64,
-        _file_info: &mut FileInfo,
-    ) -> Result<()> {
-        denied()
-    }
-
-    fn set_security(
-        &self,
-        _context: &Handle,
-        _security_information: u32,
-        _modification_descriptor: ModificationDescriptor,
-    ) -> Result<()> {
-        denied()
-    }
 }
 
-/// 全員に全権限。できる操作は、ここではなく各関数で決める。
-fn security() -> io::Result<Vec<u8>> {
+/// アクセス権の記述を、WinFsp に渡す形にする。どの場所で何ができるかは、ここではなく各関数で決める。
+fn security(text: PCWSTR) -> io::Result<Vec<u8>> {
     let mut sd = PSECURITY_DESCRIPTOR::default();
     // SAFETY: 成功したときだけ、返された領域を長さの分だけ読み、写した後に1回だけ解放する
     unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)"),
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )?;
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(text, SDDL_REVISION_1, &mut sd, None)?;
         let len = GetSecurityDescriptorLength(sd) as usize;
         let out = std::slice::from_raw_parts(sd.0.cast::<u8>(), len).to_vec();
         LocalFree(Some(HLOCAL(sd.0)));

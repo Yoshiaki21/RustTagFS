@@ -1,9 +1,10 @@
 ﻿# IrfanView を操作し、調査用ドライブへの呼び出しを記録する
 #   irfanview.ps1 <作業フォルダ（seed.ps1 で作ったもの）> [-Only シナリオ名,...] [-Strict]
 # -Strict は、画像でも一時ファイルでもない名前の作成を拒否したときの動きを見る（記録の名前に strict- が付く）
+# -Real は、調査用ドライブの代わりに実物をマウントし、<作業フォルダ>\real\ に画面の文言と結果を残す
 # 記録は <作業フォルダ>\logs\iv-<シナリオ>,<形式>.log。保存された画像は <作業フォルダ>\result\ に写す
 # 利用者の設定の写しを使い、元の設定は変えない。メニューの番号は 4.76（日本語）で調べたもの
-param([Parameter(Mandatory)][string]$Work, [string[]]$Only = @(), [string]$Drive, [string]$Run, [switch]$Strict)
+param([Parameter(Mandatory)][string]$Work, [string[]]$Only = @(), [string]$Drive, [string]$Run, [switch]$Strict, [switch]$Real)
 . "$PSScriptRoot\common.ps1"
 Add-Type @'
 using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
@@ -157,11 +158,12 @@ try {
         }
         Mark '閉じる'
         Close-View
-        Settle; Mark "終了 $name"
+        Settle; Show-Tree; Mark "終了 $name"
         $to = Join-Path $Work "result\$name,$label"
         New-Item -ItemType Directory -Force $to | Out-Null
         # 起動した後にできたドライブを PowerShell が知らないことがあるので、.NET で読む
         foreach ($d in '風景', '海') {
+            if (-not [IO.Directory]::Exists("$Drive\タグあり\$d")) { continue }
             foreach ($f in [IO.Directory]::GetFiles("$Drive\タグあり\$d", "*.$ext")) {
                 [IO.File]::Copy($f, (Join-Path $to "$d-$(Split-Path $f -Leaf)"), $true)
             }
