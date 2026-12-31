@@ -57,6 +57,11 @@ impl Writer {
         }
     }
 
+    /// 起動した ExifTool を終わらせる。次に必要になれば、また起動する。
+    pub fn close(&self) {
+        *self.exiftool.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// 1回の差し替えでタグを書く。画像本体とほかのメタデータは変えない。
     ///
     /// 同じ画像に対して同時に呼ばないこと。失敗したときは、元のファイルは変わらない。

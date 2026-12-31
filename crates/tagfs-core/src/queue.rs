@@ -226,6 +226,8 @@ impl Writers {
                 error!("書き込みスレッドが異常終了しました");
             }
         }
+        // ほかのスレッドがライブラリを持ったまま終わっても、ExifTool を残さない
+        self.library.writer.close();
         let left = self.library.queue.len();
         if left > 0 {
             warn!("{left} 枚の画像にタグを書けていません。次の起動で書きます（タグはDBに残っています）");

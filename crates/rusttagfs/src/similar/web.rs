@@ -5,13 +5,14 @@ use std::io::{Cursor, stderr, stdout};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
+use axum::Json;
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, body::Body};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tagfs_core::{ImageId, Library};
@@ -147,7 +148,8 @@ async fn style() -> Response {
     text("text/css; charset=utf-8", include_str!("style.css"))
 }
 
-async fn quit(State(app): Shared) -> StatusCode {
+// 本文も受け取る。読み残して閉じると、応答が届く前に接続が切れることがある
+async fn quit(State(app): Shared, _: Bytes) -> StatusCode {
     app.quit.notify_one();
     StatusCode::NO_CONTENT
 }

@@ -77,13 +77,13 @@ impl Screen {
 
     fn raw(&self, method: &str, path: &str, host: &str, body: &str) -> (u16, Vec<u8>, String) {
         let mut s = TcpStream::connect(&self.host).unwrap();
-        write!(
-            s,
+        // 1回で送る。分けると、断られて閉じられた後に残りを送ることがある
+        let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\n\r\n{body}",
             body.len()
-        )
-        .unwrap();
+        );
+        s.write_all(request.as_bytes()).unwrap();
         let mut all = Vec::new();
         s.read_to_end(&mut all).unwrap();
         let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();

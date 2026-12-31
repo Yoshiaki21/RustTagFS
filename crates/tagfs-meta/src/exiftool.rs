@@ -4,13 +4,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::xmp::date_text;
 use crate::{MetaError, Result, TagUpdate};
 
 /// 1枚の書き込みがこれより長くかかったら、固まったとみなす。
 const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 終わるように頼んでから、止めるまで待つ時間。
+const CLOSING: Duration = Duration::from_secs(5);
 
 pub(crate) struct ExifTool {
     child: Child,
@@ -105,6 +108,17 @@ impl ExifTool {
 
 impl Drop for ExifTool {
     fn drop(&mut self) {
+        // 先に、終わるように頼む。本物を子として起動する形の ExifTool（Chocolatey など）では、
+        // 止めても子が残り、こちらの標準出力を持ち続けるため。13.59 以前は、入力を閉じるだけでは終わらない
+        if self.stdin.write_all(b"-stay_open\nFalse\n").is_ok() && self.stdin.flush().is_ok() {
+            let limit = Instant::now() + CLOSING;
+            // 終わると、出力が閉じて Disconnected になる
+            while self
+                .lines
+                .recv_timeout(limit.saturating_duration_since(Instant::now()))
+                .is_ok()
+            {}
+        }
         // 書き込みは終わっているので、止めても画像は壊れない
         let _ = self.child.kill();
         let _ = self.child.wait();
