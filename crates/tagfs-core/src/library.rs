@@ -61,15 +61,22 @@ pub trait Listener: Send + Sync {
     fn failed(&self, _name: &str, _place: &Path) {}
 }
 
+/// 消した画像を入れる、OSのゴミ箱。
+pub trait Recycler: Send + Sync {
+    /// ゴミ箱へ移し、移した先を返す。入れられないときは、完全に消さずにエラーを返すこと。
+    fn recycle(&self, path: &Path) -> std::io::Result<PathBuf>;
+}
+
 /// ロックは「画像ごとのロック（queue）→ DB → 索引」の順に取る。索引を持ったまま、ほかを取らない。
 /// 索引を変えるときは、必ずDBのロックも取る。
 pub struct Library {
     root: PathBuf,
-    db: Mutex<Db>,
+    pub(crate) db: Mutex<Db>,
     index: RwLock<Index>,
     pub(crate) queue: Queue,
     pub(crate) writer: Writer,
     listener: OnceLock<Box<dyn Listener>>,
+    recycler: OnceLock<Box<dyn Recycler>>,
     pub(crate) uploads: Uploads,
 }
 
@@ -238,6 +245,7 @@ impl Library {
             queue: Queue::new(pending),
             writer: Writer::new(exiftool),
             listener: OnceLock::new(),
+            recycler: OnceLock::new(),
             uploads: Uploads::default(),
         };
         for id in recent {
@@ -266,6 +274,15 @@ impl Library {
     /// 変更を伝える相手を決める。1回だけ呼べる。
     pub fn set_listener(&self, listener: Box<dyn Listener>) {
         let _ = self.listener.set(listener);
+    }
+
+    /// 消した画像の行き先。決めなければ `.trash/` へ移す。
+    pub fn set_recycler(&self, recycler: Box<dyn Recycler>) {
+        let _ = self.recycler.set(recycler);
+    }
+
+    pub(crate) fn recycler(&self) -> Option<&dyn Recycler> {
+        self.recycler.get().map(|r| &**r)
     }
 
     pub(crate) fn listener(&self) -> Option<&dyn Listener> {

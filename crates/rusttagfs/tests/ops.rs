@@ -227,19 +227,31 @@ fn 画像の削除() {
     assert_eq!(names(&m("タグなし")).len(), 0);
     assert!(!e.src("a.png").exists() && !e.src("b.png").exists());
     let mut files = trash(&e);
-    files.sort_by_key(|p| p.to_string_lossy().rsplit('_').next().unwrap().to_owned());
+    files.sort_by_key(|p| p.to_string_lossy().rsplit(['_', '/']).next().unwrap().to_owned());
     assert_eq!(files.iter().map(|p| body_hash(p).unwrap()).collect::<Vec<_>>(), hashes);
-    let place = files[0]
-        .strip_prefix(e.src(".trash"))
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .replace('\\', "/");
-    assert_eq!(
-        place.split('/').map(str::len).collect::<Vec<_>>(),
-        [4, 2, 2, 32 + "_a.png".len()],
-        "{place}"
-    );
+    if cfg!(windows) {
+        // OSのゴミ箱を使えないときの置き場所
+        let place = files[0].strip_prefix(e.src(".trash")).unwrap();
+        let place = place.to_str().unwrap().replace('\\', "/");
+        assert_eq!(
+            place.split('/').map(str::len).collect::<Vec<_>>(),
+            [4, 2, 2, 32 + "_a.png".len()],
+            "{place}"
+        );
+    } else {
+        assert!(!e.src(".trash").exists());
+        let info = fs::read_to_string(e.dir.path().join("data/Trash/info/a.png.trashinfo")).unwrap();
+        // ゴミ箱から、元フォルダの元の場所へ戻せる
+        let path = info.lines().find_map(|l| l.strip_prefix("Path=")).unwrap();
+        assert_eq!(
+            std::path::Path::new(path),
+            e.src("").canonicalize().unwrap().join("a.png")
+        );
+        fs::rename(&files[0], path).unwrap();
+        until("戻した画像が見える", || m("タグなし/a.png").exists());
+        fs::rename(path, &files[0]).unwrap();
+    }
+    assert!(names(&e.src(".rusttagfs/staging")).is_empty(), "予備は残さない");
     // 移す前に、最新のタグを書き終えている
     assert_eq!(read_metadata(&files[0]).unwrap().subjects, [""; 0]);
     e.stop("-TERM");

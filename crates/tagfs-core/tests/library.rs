@@ -93,7 +93,14 @@ fn タグごとに分けて平らに見せる() {
     e.write("e.png", &image(5, &["SEA", "a:b"], false));
     e.write("hidden.png", &image(6, &["a/b"], false));
     e.write("broken.png", b"not an image");
-    for skip in [".trash/x.png", ".rusttagfs/staging/x.png", "folder.jpg", "memo.txt"] {
+    for skip in [
+        ".trash/x.png",
+        ".rusttagfs/staging/x.png",
+        ".Trash-1000/files/x.png",
+        "sub/$RECYCLE.BIN/S-1/$Rx.png",
+        "folder.jpg",
+        "memo.txt",
+    ] {
         e.write(skip, &image(9, &["除外"], false));
     }
     let (lib, r) = e.open();
@@ -325,7 +332,7 @@ fn 前の版のDBを引き継ぐ() {
     // 版1には、似た画像の表がなかった
     let conn = rusqlite::Connection::open(e.db()).unwrap();
     conn.execute_batch(
-        "DROP TABLE compared; DROP TABLE looks; DROP TABLE decided; 
+        "DROP TABLE overwritten; DROP TABLE compared; DROP TABLE looks; DROP TABLE decided; 
          DROP INDEX images_caseless; ALTER TABLE images DROP COLUMN caseless; PRAGMA user_version = 1",
     )
     .unwrap();
@@ -334,6 +341,21 @@ fn 前の版のDBを引き継ぐ() {
     assert_eq!((report.images, report.read), (1, 0));
     assert!(lib.index().tag("海").is_some());
     assert!(lib.similar_known().unwrap().looks.is_empty());
+}
+
+#[test]
+fn 版3のDBに上書き前の記録を足す() {
+    let e = Env::new();
+    e.write("a.png", &image(1, &["海"], true));
+    drop(e.open());
+    let conn = rusqlite::Connection::open(e.db()).unwrap();
+    conn.execute_batch("DROP TABLE overwritten; PRAGMA user_version = 3")
+        .unwrap();
+    drop(conn);
+    let (lib, report) = e.open();
+    assert_eq!((report.images, report.read), (1, 0));
+    assert_eq!(tagged(&lib, "海"), ["a.png"]);
+    assert!(e.sql("SELECT path FROM overwritten").is_empty());
 }
 
 /// 版2の Windows 版は、自作の関数を使う索引を作っていた。関数のない CachyOS 版でも書き込めること。
@@ -348,7 +370,7 @@ fn 前の版のWindowsのDBも引き継ぐ() {
     conn.create_scalar_function("fold", 1, flags, |c| Ok(c.get::<String>(0)?.to_uppercase()))
         .unwrap();
     conn.execute_batch(
-        "DROP INDEX images_caseless; ALTER TABLE images DROP COLUMN caseless;
+        "DROP TABLE overwritten; DROP INDEX images_caseless; ALTER TABLE images DROP COLUMN caseless;
          CREATE INDEX images_fold ON images (fold(name)); PRAGMA user_version = 2",
     )
     .unwrap();

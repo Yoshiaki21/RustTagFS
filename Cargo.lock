@@ -1469,6 +1469,7 @@ dependencies = [
  "libc",
  "notify",
  "rayon",
+ "rusqlite",
  "serde",
  "serde_json",
  "signal-hook",
@@ -1485,6 +1486,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows",
+ "windows-core",
  "winfsp",
 ]
 

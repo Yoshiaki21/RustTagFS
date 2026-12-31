@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
-use tagfs_core::{Watcher, Writers};
+use tagfs_core::{Cleaner, Watcher, Writers};
 use tagfs_winfsp::Mounted;
 use tracing::error;
 
@@ -43,6 +43,7 @@ pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), Str
             error!("元フォルダを監視できません。外部での変更は、次の起動まで反映されません: {e}");
         })
         .ok();
+    let cleaner = Cleaner::start(&library, config.trash.age());
     announce(&source, Path::new(&drive), &report);
     let receiving = library.clone();
     std::thread::spawn(move || {
@@ -73,6 +74,7 @@ pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), Str
     }
     mounted.unmount();
     library.close_uploads();
+    cleaner.finish();
     if let Some(w) = watcher {
         w.finish();
     }

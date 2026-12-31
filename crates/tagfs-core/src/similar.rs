@@ -176,7 +176,7 @@ impl Library {
         Ok(())
     }
 
-    /// `remove` のタグをすべて `keep` に付け、書けたことを確かめてから、`remove` を `.trash/` へ移す。
+    /// `remove` のタグをすべて `keep` に付け、書けたことを確かめてから、`remove` をOSのゴミ箱へ移す。
     /// 途中で失敗したら、画像は2枚とも残る。
     pub fn keep_one(&self, keep: ImageId, remove: ImageId) -> Result<PathBuf> {
         if keep == remove {

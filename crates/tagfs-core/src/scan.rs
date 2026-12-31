@@ -1,12 +1,13 @@
 //! 元フォルダの走査。
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tagfs_meta::{Format, TEMP_PREFIX};
 use tracing::{info, warn};
@@ -30,6 +31,15 @@ pub(crate) struct Scan {
     pub nested: Option<PathBuf>,
 }
 
+/// OSが作るゴミ箱のフォルダか。元フォルダがドライブの直下などにあると、その中にできる。
+pub(crate) fn is_os_trash(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let user = name.strip_prefix(".Trash-");
+    name == ".Trash"
+        || user.is_some_and(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit()))
+        || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+}
+
 /// 対象の画像ファイル名か。
 pub fn is_target(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -42,11 +52,19 @@ pub fn is_target(name: &str) -> bool {
 }
 
 pub(crate) fn mtime_nanos(m: &Metadata) -> Result<i64> {
+    Ok(nanos(m.modified()?))
+}
+
+pub(crate) fn now_nanos() -> i64 {
+    nanos(SystemTime::now())
+}
+
+fn nanos(t: SystemTime) -> i64 {
     let nanos = |d: std::time::Duration| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
-    Ok(match m.modified()?.duration_since(UNIX_EPOCH) {
+    match t.duration_since(UNIX_EPOCH) {
         Ok(d) => nanos(d),
         Err(e) => -nanos(e.duration()),
-    })
+    }
 }
 
 /// サブフォルダも含めて並列に走査する。画像の中身は読まない。
@@ -171,7 +189,7 @@ fn walk<'s>(
         let path = dir.join(&name);
         // シンボリックリンクはたどらない（輪になったり、元フォルダの外へ出たりするため）
         if kind.is_dir() {
-            if dir.as_os_str().is_empty() && (name == TRASH_DIR || name == WORK_DIR) {
+            if dir.as_os_str().is_empty() && (name == TRASH_DIR || name == WORK_DIR) || is_os_trash(&name) {
                 continue;
             }
             if is_source(&root.join(&path)) {

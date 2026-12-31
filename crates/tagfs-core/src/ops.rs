@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::db::Db;
 use crate::index::{Image, ImageId, TagId};
-use crate::{FolderId, Library, Node, TRASH_DIR, TagError, TagName, is_target, names};
+use crate::{FolderId, Library, Node, Recycler, TRASH_DIR, TagError, TagName, is_target, names};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpError {
@@ -223,7 +223,7 @@ impl Library {
         Ok(folder.entries().iter().filter_map(change).collect())
     }
 
-    /// 画像を消す。タグフォルダではそのタグを外し、`タグなし` では元の画像を `.trash/` へ移す。
+    /// 画像を消す。タグフォルダではそのタグを外し、`タグなし` では元の画像をOSのゴミ箱へ移す。
     pub fn remove_file(&self, parent: Node, name: &str) -> Result<()> {
         let node = loop {
             match self.find(parent, name)? {
@@ -261,12 +261,14 @@ impl Library {
         self.move_to_trash(id, Image::is_untagged).map(|_| ())
     }
 
-    /// 画像を `.trash/` へ移し、置き場所を返す。`allowed` が偽なら何もしない。画像を占有した状態で呼ぶこと。
+    /// 画像をOSのゴミ箱へ移し、置き場所を返す。入れられなければ `.trash/` へ移す。
+    ///
+    /// `allowed` が偽なら何もしない。画像を占有した状態で呼ぶこと。
     pub(crate) fn move_to_trash(&self, id: ImageId, allowed: impl Fn(&Image) -> bool) -> Result<PathBuf> {
         if !self.queue.is_open(id)
             && let Err(e) = self.write_now(id)
         {
-            warn!("画像 {id} は、最新のタグを書けないまま {TRASH_DIR} へ移します: {e}");
+            warn!("画像 {id} は、最新のタグを書けないままゴミ箱へ移します: {e}");
         }
         let mut db = self.db();
         let image = self
@@ -275,17 +277,33 @@ impl Library {
             .filter(|i| allowed(i))
             .cloned()
             .ok_or(OpError::NotFound)?;
-        let to = self.trash_path(&image.path)?;
         let from = self.root().join(&image.path);
-        tagfs_meta::rename(&from, &to)?;
+        let recycled = match self.recycler() {
+            Some(r) => self.recycle(r, &from)?,
+            None => None,
+        };
+        let in_os = recycled.is_some();
+        let to = match recycled {
+            Some(to) => to,
+            None => {
+                let to = self.trash_path("", &image.path)?;
+                tagfs_meta::rename(&from, &to)?;
+                to
+            }
+        };
         let removed = db.transaction().and_then(|tx| {
             tx.remove(id)?;
             tx.commit()
         });
-        if let Err(e) = removed {
-            // DBに記録できなければ、なかったことにする
-            tagfs_meta::rename(&to, &from)?;
-            return Err(e.into());
+        match removed {
+            // ゴミ箱からは戻せない。記録は、次の起動で元フォルダと突き合わせたときに消える
+            Err(e) if in_os => warn!("{} を消したことを記録できません: {e}", image.path.display()),
+            Err(e) => {
+                // DBに記録できなければ、なかったことにする
+                tagfs_meta::rename(&to, &from)?;
+                return Err(e.into());
+            }
+            Ok(()) => {}
         }
         self.queue.forget(id);
         self.index_mut().remove(id);
@@ -293,10 +311,40 @@ impl Library {
         Ok(to)
     }
 
-    /// `.trash/` の中の、まだ使われていない置き場所。
-    pub(crate) fn trash_path(&self, image: &Path) -> Result<PathBuf> {
+    /// OSのゴミ箱へ移し、移した先を返す。入れられず、`from` が残っていれば `None`。
+    ///
+    /// ゴミ箱へ入れるのはOSの機能で、完全に消されることもありうる。終わるまで、同じ中身を別の名前でも持っておく。
+    /// 途中で落ちたら、次の起動で `failed/` へ移る。
+    fn recycle(&self, recycler: &dyn Recycler, from: &Path) -> Result<Option<PathBuf>> {
+        let name = from.file_name().unwrap_or_default().to_string_lossy();
+        let spare = self
+            .staging()
+            .join(names::prefixed(&format!("{}_", Uuid::new_v4().simple()), &name));
+        let linked = fs::create_dir_all(self.staging()).and_then(|()| fs::hard_link(from, &spare));
+        let result = recycler.recycle(from);
+        if let Err(e) = &result {
+            warn!("{} をOSのゴミ箱に入れられません: {e}", from.display());
+            if linked.is_ok() && !from.try_exists()? {
+                tagfs_meta::rename(&spare, from)?;
+                return Ok(None);
+            }
+        }
+        if linked.is_ok()
+            && let Err(e) = tagfs_meta::patiently(|| fs::remove_file(&spare))
+        {
+            warn!("{} を消せません: {e}", spare.display());
+        }
+        Ok(result.ok())
+    }
+
+    /// `.trash/` の `kind` の中の、まだ使われていない置き場所。
+    pub(crate) fn trash_path(&self, kind: &str, image: &Path) -> Result<PathBuf> {
         let now = jiff::Zoned::now();
-        let dir = self.root().join(TRASH_DIR).join(now.strftime("%Y/%m/%d").to_string());
+        let dir = self
+            .root()
+            .join(TRASH_DIR)
+            .join(kind)
+            .join(now.strftime("%Y/%m/%d").to_string());
         fs::create_dir_all(&dir)?;
         let name = image.file_name().unwrap_or_default().to_string_lossy();
         Ok(dir.join(names::prefixed(&format!("{}_", Uuid::new_v4().simple()), &name)))

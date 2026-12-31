@@ -59,6 +59,8 @@
 | 受け取り（取り込み・コピー・上書き保存）、重複の判定、開いたファイルの読み書き | `crates/tagfs-core/src/upload.rs` |
 | 元フォルダの監視（追加・変更・移動・削除の反映） | `crates/tagfs-core/src/watch.rs` |
 | 裏での書き込み（待ち行列、再試行、終了時の書き切り） | `crates/tagfs-core/src/queue.rs` |
+| 上書き前の画像の片付け（完全に消すのはここだけ） / `clean` コマンド | `crates/tagfs-core/src/clean.rs`、`crates/rusttagfs/src/clean.rs` |
+| OSのゴミ箱へ移す（Linux / Windows） | `crates/rusttagfs/src/recycle/{linux,windows}.rs` |
 | DBの表と読み書き、1日1回の控え | `crates/tagfs-core/src/db.rs` |
 | タグ名の規則 / 表示名の番号 / 走査と除外 | `crates/tagfs-core/src/{tags,names,scan}.rs` |
 | 形式ごとの構造の解析（trait `Container`） | `crates/tagfs-meta/src/{png,jpeg,jxl}.rs` |
@@ -113,7 +115,8 @@
 
 画像を失わないための規則
 - 検査や書き込みに失敗しても受け取ったデータを消さず、`.rusttagfs/failed/` へ移す
-- `タグなし` での削除と上書き保存の前の画像は `.trash/年/月/日/<UUID>_<名前>` へ移す。完全削除の機能は作らない
+- `タグなし` での削除と `similar` で残さない画像は、OSのゴミ箱へ移す。入れられなければ `.trash/年/月/日/<UUID>_<名前>` へ移す。終わるまで `staging/` に予備のハードリンクを持つ（OS側で完全に消されても失わないため）
+- 上書き保存の前の画像は `.trash/上書き前/年/月/日/` に置き、7日後のマウントで完全に消す。完全に消すのはこれだけで、DBに記録があり、上書き後の画像が無事なものに限る
 - 別の画像を上書きする移動・改名は `EEXIST`。内容の一致を確認できないデータは捨てない
 - 重複とみなすのは画像本体のハッシュが一致するときだけ。計算できなければ「重複なし」
 
@@ -139,7 +142,7 @@
 
 タグ操作と書き込み
 - タグ操作はDBと索引だけを更新して応答し、ファイルへは別スレッドで書く。`pending_writes` にある画像は**DBのタグを正とする**
-- 書き込み待ちの画像を開く・`.trash/` へ移すときは、その画像だけ先に書き終える。終了時は書き終えてからアンマウントする
+- 書き込み待ちの画像を開く・ゴミ箱へ移すときは、その画像だけ先に書き終える。終了時は書き終えてからアンマウントする
 
 DBの置き場所
 - DB一式は `<元フォルダ>/.rusttagfs/db/` に置く（フォルダごと写して引き継ぐため）。設定とログはPCごとの場所
@@ -156,6 +159,7 @@ DBの置き場所
 - XMP の `dc:subject` と `rusttagfs:Managed` / `rusttagfs:ImageDate` だけを書き換える。画像本体とほかのメタデータは1バイトも変えない。IPTC は書かない
 - 一時ファイル → fsync → rename。DBにも同じタグとXMPの控えを持ち、編集で消えたら書き戻す
 - ロックは「受け取り（io → importing）→ 画像ごと（queue）→ DB → 索引」の順に取る（逆に取ると互いに待ち続ける）。索引はDBのロックを持って変える
+- `clean` コマンドはDBに書かない（マウント中のプロセスの書き込みを失敗させないため）。記録は次のマウントで消す
 - 開いている画像は書き換えない（読んでいる途中で中身が入れ替わるため）。閉じられてから書く
 - 自分の書き込みは、サイズと更新時刻が索引と一致するかで見分ける
 
@@ -166,7 +170,7 @@ DBの置き場所
 - 読めない画像は `.rusttagfs/unreadable/` へそのまま写す。検証は計画に頼らず、両方のファイルを読み直して比べる
 - `similar` は pHash → 区画ごとの差（16画素）と色の偏り（8画素、符号付き）の最大値で判定する。差だけでは、JPEG の劣化と淡い差分を分けられないため。自動では1枚も整理しない
 - `similar` はマウント中は動かさない（DBと索引を2つのプロセスで持たないため）
-- 1枚を残す操作は、比べた後で両方とも変わっていないこと、残す側のファイルにタグが書けたことを確かめてから `.trash/` へ移す
+- 1枚を残す操作は、比べた後で両方とも変わっていないこと、残す側のファイルにタグが書けたことを確かめてからゴミ箱へ移す
 - 判定の記録は画像の番号で持ち、中身が変わると消える。「全部残す」は画像本体のハッシュで覚える（改名やタグの変更で消えないため）
 - 確認画面は 127.0.0.1 だけで待ち受け、URLのトークンと Host の両方を確かめる
 
@@ -180,6 +184,7 @@ cargo test --workspace --all-features   # exiftool・cjxl・convert が必要
 cargo run --release --example scan_bench -- <空のフォルダ> [枚数]
 cargo build --release -p rusttagfs && cargo build --release -p tagfs-core --example scan_bench && tools/bench/ops.py <存在しないフォルダ>
 cargo run --release -p rusttagfs -- similar --scan-only <元フォルダ>
+cargo run --release -p rusttagfs -- clean <元フォルダ>   # --apply で消す
 cargo run --release -p tagfs-similar --features testimg --example similar_bench -- <空のフォルダ> [枚数]
 cargo build --examples && tools/investigate/dolphin.sh <作業フォルダ> <シナリオ>
 cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <シナリオ>   # 実物で確かめる
@@ -220,6 +225,8 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 - Windows のログオフとシャットダウンは、隠しウィンドウで受け取る（user32 を読み込んだプロセスには、コンソールの合図が届かないため）
 - 画面なしの起動では、見えないコンソールを持たせる（まったくないと、ExifTool を起動するたびに画面が出る）
 - Windows は「ドライブが付いた・外れた」の知らせを1つずつ配るので、マウントを繰り返すテストの後は、数時間たまって遅れて届くことがある。届くと、同じ文字を開いているエクスプローラーの窓が閉じる（サインアウトし直せば消える見込み）。結合テストの後の手動確認では疑うこと
+- Windows のごみ箱は `\\?\` 付きのパスを受け付けず、入らないものを黙って完全に消すことがある。`PreDeleteItem` で止め、`PostDeleteItem` で移した先を確かめる
+- テストで利用者のゴミ箱を使わない。Linux は `XDG_DATA_HOME`、Windows は `RUSTTAGFS_NO_RECYCLE` で分ける（`common::isolate`）
 - 現行版の不具合（指示書13章）を引き継がない
 
 ### 7. 変更履歴（任意）

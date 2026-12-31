@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 mod background;
+mod clean;
 mod config;
 mod log;
 mod migrate;
@@ -12,6 +13,7 @@ mod notice;
 mod open;
 mod paths;
 mod progress;
+mod recycle;
 #[cfg(windows)]
 mod session;
 mod similar;
@@ -77,6 +79,16 @@ enum Command {
         /// 計画と対応表の置き場所（既定: 新しい元フォルダの名前に「-移行」を付けたフォルダ）
         #[arg(long)]
         work: Option<PathBuf>,
+    },
+    /// 上書き保存の前の画像（.trash/上書き前）を片付ける。マウント中でも使える
+    ///
+    /// 何も付けなければ一覧を表示するだけ。上書きから1時間以内のものと、上書きした後の画像が無事か確かめられないものは残す。
+    Clean {
+        /// 画像が入っている元フォルダ
+        source: PathBuf,
+        /// 完全に消す。元に戻せない
+        #[arg(long)]
+        apply: bool,
     },
     /// 似た画像を探し、ブラウザで確かめながら整理する（マウント中は使えない）
     Similar {
@@ -147,6 +159,7 @@ fn run(args: Args) -> Result<Option<String>, String> {
             apply,
             work,
         } => migrate::run(&current, &source, work.as_deref(), apply, &config),
+        Command::Clean { source, apply } => clean::run(&source, apply),
         Command::Similar {
             source,
             scan_only,

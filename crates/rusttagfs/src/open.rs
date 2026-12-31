@@ -9,7 +9,7 @@ use tagfs_core::{DB_FILE, Library, StartReport, backup_db, copy_db, db_dir, is_s
 use tracing::{info, warn};
 
 use crate::config::Config;
-use crate::paths;
+use crate::{paths, recycle};
 
 /// 画像のある元フォルダとして使ったことを、この PC に残す印
 const USED: &str = "source.txt";
@@ -57,6 +57,7 @@ pub fn open_library(source: &Path, config: &Config) -> Result<(File, Library, St
         Err(e) => warn!("DBの控えを取れません: {e}"),
     }
     let (library, report) = Library::open(source, &db, &config.exiftool).map_err(|e| e.to_string())?;
+    recycle::connect(&library);
     if report.images > 0 && !used.exists() {
         let mark = paths::plain(&source.to_string_lossy()).into_owned();
         if let Err(e) = fs::create_dir_all(&here).and_then(|()| fs::write(&used, mark)) {

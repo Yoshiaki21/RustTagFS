@@ -11,10 +11,15 @@ exiftool = "exiftool"
 duplicates = true
 # ExifTool で書いたこと
 exiftool = true
-# ファイル操作の細かい記録。false でも、.trash/ への移動など大事なものは残る
+# ファイル操作の細かい記録。false でも、ゴミ箱への移動など大事なものは残る
 operations = false
 # 警告とエラー
 errors = true
+
+# 上書き保存の前の画像（元フォルダの .trash/上書き前/）の片付け
+[trash]
+# 残しておく日数。過ぎたものは、マウントしたときに完全に消す。0 なら自動では消さない
+overwritten_days = 7
 
 # 似た画像の判定（rusttagfs similar）の境目。決め方は docs/似た画像の調査.md
 [similar]

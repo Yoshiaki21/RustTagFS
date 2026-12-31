@@ -2,11 +2,17 @@
 #![allow(non_snake_case)]
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tagfs_core::migrate::{self, Map};
-use tagfs_core::{FolderId, Library, Node, TAGGED, UNTAGGED, Writers};
+use tagfs_core::{
+    Cleaner, Db, FolderId, Keep, Library, Node, Recycler, TAGGED, UNTAGGED, Writers, check_overwritten,
+    remove_overwritten,
+};
 use tagfs_meta::testimg::{jpeg, jxl_box, jxl_codestream, jxl_container, png, png_chunk};
 use tagfs_meta::{Writer, body_hash, read_metadata};
 
@@ -162,4 +168,124 @@ fn タグの付け替えと上書き保存がファイルに届く() {
     let trash = trashed(&root);
     assert_eq!(trash.len(), 2);
     assert!(trash.iter().any(|p| body_hash(p).unwrap() == old), "前の画像が残る");
+}
+
+/// 決めたとおりに振る舞うゴミ箱。
+struct Bin {
+    dir: PathBuf,
+    how: How,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Works,
+    Refuses,
+    /// 完全に消して、失敗したと言う
+    Destroys,
+}
+
+impl Recycler for Bin {
+    fn recycle(&self, path: &Path) -> io::Result<PathBuf> {
+        let to = self.dir.join(path.file_name().unwrap());
+        match self.how {
+            How::Works => fs::rename(path, &to).map(|()| to),
+            How::Refuses => Err(io::Error::other("断る")),
+            How::Destroys => fs::remove_file(path).and(Err(io::Error::other("消えた"))),
+        }
+    }
+}
+
+#[test]
+fn ゴミ箱に入らなくても画像は残る() {
+    for how in [How::Works, How::Refuses, How::Destroys] {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, bin) = (dir.path().join("src"), dir.path().join("bin"));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&bin).unwrap();
+        let data = png(60, 40, 1, 500, &[prompt()]);
+        fs::write(root.join("a.png"), &data).unwrap();
+        fs::write(root.join("b.png"), png(60, 40, 2, 500, &[])).unwrap();
+        readonly(&root.join("a.png"));
+        let (library, _) = Library::open(&root, &dir.path().join("tagfs.db"), Path::new("/ない")).unwrap();
+        library.set_recycler(Box::new(Bin { dir: bin.clone(), how }));
+        let untagged = library.lookup(Node::Root, UNTAGGED).unwrap();
+        library.remove_file(untagged, "a.png").unwrap();
+        assert!(!root.join("a.png").exists() && library.lookup(untagged, "a.png").is_none());
+        let kept = if how == How::Works {
+            vec![bin.join("a.png")]
+        } else {
+            trashed(&root)
+        };
+        assert_eq!(kept.len(), 1);
+        assert!(fs::read(&kept[0]).unwrap() == data);
+        assert_eq!(trashed(&root).len(), usize::from(how != How::Works));
+        let staging = fs::read_dir(root.join(".rusttagfs/staging")).unwrap();
+        assert_eq!(staging.count(), 0, "予備は残さない");
+    }
+}
+
+#[test]
+fn 上書き前の画像を片付ける() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src");
+    fs::create_dir(&root).unwrap();
+    let names = ["a.png", "b.png", "c.png", "d.png"];
+    for (name, seed) in names.iter().zip(1..) {
+        fs::write(root.join(name), png(60, 40, seed, 500, &[])).unwrap();
+    }
+    readonly(&root.join("a.png"));
+    let path = dir.path().join("tagfs.db");
+    let (library, _) = Library::open(&root, &path, Path::new("/ない")).unwrap();
+    let library = Arc::new(library);
+    let writers = Writers::start(&library);
+    let untagged = library.lookup(Node::Root, UNTAGGED).unwrap();
+    for (name, seed) in names.iter().zip(11..) {
+        let file = library
+            .open_file(library.lookup(untagged, name).unwrap(), true, 1)
+            .unwrap();
+        file.set_len(0).unwrap();
+        file.write_at(&png(30, 20, seed, 300, &[]), 0).unwrap();
+        file.flush().unwrap();
+    }
+    library.wait_writes();
+    let top = root.join(".trash/上書き前");
+    assert_eq!(trashed(&root).len(), 4);
+    assert!(trashed(&root).iter().all(|p| p.starts_with(&top)));
+    // b は上書きした後の画像が消え、c は壊れた。ほかに、記録のないものと、片付けの対象でないものがある
+    library.remove_file(untagged, "b.png").unwrap();
+    fs::write(root.join("c.png"), &png(30, 20, 13, 300, &[])[..200]).unwrap();
+    fs::create_dir_all(top.join("2020/01/02")).unwrap();
+    fs::create_dir_all(top.join("2020/01/03")).unwrap();
+    fs::write(top.join("2020/01/02/x_y.png"), "x").unwrap();
+
+    let db = Mutex::new(Db::open(&path).unwrap());
+    let go = AtomicBool::new(false);
+    let check = |age| check_overwritten(&root, &db, age, &go).unwrap();
+    let recent = check(Duration::from_secs(3600));
+    assert_eq!(recent.iter().filter(|o| o.keep == Some(Keep::Recent)).count(), 4);
+    assert_eq!(remove_overwritten(&root, &recent, &go), (0, 0));
+    assert!(!top.join("2020/01/03").exists() && top.join("2020/01/02").exists());
+
+    let cleaner = Cleaner::start(&library, Some(Duration::ZERO));
+    let records = || -> i64 {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row("SELECT count(*) FROM overwritten", [], |r| r.get(0))
+            .unwrap()
+    };
+    let limit = Instant::now() + Duration::from_secs(10);
+    while records() > 2 {
+        assert!(Instant::now() < limit, "片付かない");
+        std::thread::yield_now();
+    }
+    cleaner.finish();
+    let left = check(Duration::ZERO);
+    let find = |name: &str| left.iter().find(|o| o.path.to_string_lossy().ends_with(name));
+    assert!(find("a.png").is_none() && find("d.png").is_none());
+    assert_eq!(find("b.png").unwrap().keep, Some(Keep::Gone));
+    assert!(matches!(find("c.png").unwrap().keep, Some(Keep::Broken(_))));
+    assert_eq!(find("y.png").unwrap().keep, Some(Keep::Unknown));
+    // 上書きした後の画像と、ふつうに消した画像には触らない
+    assert!(names.iter().all(|n| root.join(n).exists() == (*n != "b.png")));
+    assert_eq!(trashed(&root).len(), 4);
+    writers.finish();
 }

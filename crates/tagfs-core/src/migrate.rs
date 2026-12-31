@@ -18,7 +18,7 @@ use tagfs_meta::{
 };
 use unicode_normalization::UnicodeNormalization;
 
-use crate::scan::mtime_nanos;
+use crate::scan::{is_os_trash, mtime_nanos};
 use crate::upload::place;
 use crate::{TRASH_DIR, TagName, WORK_DIR, is_target, names};
 
@@ -193,6 +193,8 @@ fn walk(root: &Path, dir: &Path, out: &mut Walked) {
         if kind.is_dir() {
             if dir.as_os_str().is_empty() && (name == TRASH_DIR || name == WORK_DIR) {
                 out.skipped.push((path, "本ソフトの作業用フォルダ".into()));
+            } else if is_os_trash(&name) {
+                out.skipped.push((path, "OSのゴミ箱".into()));
             } else {
                 walk(root, &path, out);
             }

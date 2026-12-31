@@ -20,8 +20,8 @@ use uuid::Uuid;
 use crate::db::Record;
 use crate::index::{Image, ImageId};
 use crate::ops::{Change, OpError, Result};
-use crate::scan::mtime_nanos;
-use crate::{Attr, Entry, FolderId, Library, Node, WORK_DIR, is_target, names};
+use crate::scan::{mtime_nanos, now_nanos};
+use crate::{Attr, Entry, FolderId, Library, Node, OVERWRITTEN_DIR, WORK_DIR, is_target, names};
 
 const STAGING: &str = "staging";
 const FAILED: &str = "failed";
@@ -328,7 +328,7 @@ impl Drop for OpenFile {
 }
 
 impl Library {
-    fn staging(&self) -> PathBuf {
+    pub(crate) fn staging(&self) -> PathBuf {
         self.root().join(WORK_DIR).join(STAGING)
     }
 
@@ -978,7 +978,8 @@ impl Library {
         let Some(image) = self.index().image(id).cloned() else {
             return Ok(None);
         };
-        let trash = self.trash_path(&image.path)?;
+        let trash = self.trash_path(OVERWRITTEN_DIR, &image.path)?;
+        let kept = trash.strip_prefix(self.root()).unwrap_or(&trash).to_owned();
         keep_old(&path, &trash)?;
         replace(&u.path, &path)?;
         let found = fs::metadata(&path)?;
@@ -998,6 +999,7 @@ impl Library {
         };
         let saved = db.transaction().and_then(|tx| {
             tx.put(Some(id), &record)?;
+            tx.add_overwritten(&kept, id, now_nanos())?;
             // 書き終えていれば、確かめるだけで済む
             tx.queue_write(id)?;
             tx.commit()

@@ -247,7 +247,7 @@ fn 一枚を残すとタグを引き継ぐ() {
     assert!(!e.src("小.jpg").exists());
     let gone = trash(&e);
     assert_eq!(gone.len(), 1);
-    assert!(gone[0].to_string_lossy().ends_with("_小.jpg"));
+    assert!(gone[0].to_string_lossy().ends_with("小.jpg"));
     assert_eq!(fs::read(&gone[0]).unwrap(), small, "移した画像が変わった");
     assert_eq!(s.list(true)["same"], 0);
     // もうない組は受け付けない
@@ -302,7 +302,14 @@ fn 三枚をまとめて整理しても1枚は残る() {
     assert_eq!(all.len(), 3);
     assert!(s.decide(&json!(all)).is_empty());
     s.quit();
-    assert_eq!(common::names(&e.src("")), [".rusttagfs", ".trash", "大.png"]);
+    assert_eq!(
+        common::names(&e.src("")),
+        if cfg!(windows) {
+            vec![".rusttagfs", ".trash", "大.png"]
+        } else {
+            vec![".rusttagfs", "大.png"]
+        }
+    );
     assert_eq!(tags(&e.src("大.png")), ["1", "2", "3"]);
     assert_eq!(trash(&e).len(), 2);
 }

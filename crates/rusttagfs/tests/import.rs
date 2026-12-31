@@ -905,3 +905,67 @@ mod windows_only {
         );
     }
 }
+
+/// 上書き保存を、`days` 日前のことにする。止めてから呼ぶこと。
+fn age(e: &Env, days: i64) {
+    let conn = rusqlite::Connection::open(e.src(".rusttagfs/db/tagfs.db")).unwrap();
+    let ago = days * 24 * 60 * 60 * 1_000_000_000;
+    conn.execute("UPDATE overwritten SET saved = saved - ?1", [ago])
+        .unwrap();
+}
+
+fn clean(e: &Env, more: &[&str]) -> String {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_rusttagfs"));
+    c.arg("clean").arg(e.src("")).args(more);
+    common::isolate(&mut c, &e.dir.path().join("data"));
+    let out = c.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn 上書き前の画像を日数で片付ける() {
+    let mut e = setup();
+    let save = |e: &Env, seed| {
+        let left = trash(e).len();
+        fs::write(e.mnt("タグあり/A/a.png"), image(seed, &[])).unwrap();
+        until("差し替わる", || trash(e).len() == left + 1);
+    };
+    save(&e, 21);
+    // マウント中でも使える。1時間以内のものは残す
+    assert!(clean(&e, &["--apply"]).contains("残すもの: 1 枚"));
+    e.stop("-TERM");
+    age(&e, 6);
+    e.mount();
+    save(&e, 22);
+    e.stop("-TERM");
+    assert_eq!(trash(&e).len(), 2, "7日たつまでは残す");
+
+    // 7日を過ぎた方だけを、マウントしたときに消す
+    let conn = rusqlite::Connection::open(e.src(".rusttagfs/db/tagfs.db")).unwrap();
+    conn.execute(
+        "UPDATE overwritten SET saved = saved - 86400000000000 WHERE saved = (SELECT min(saved) FROM overwritten)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    e.mount();
+    until("古い方が消える", || trash(&e).len() == 1);
+    e.stop("-TERM");
+
+    // 設定で止められる。コマンドは日数を待たない
+    age(&e, 30);
+    let config = e.dir.path().join("data/rusttagfs/config.toml");
+    fs::write(&config, "[trash]\noverwritten_days = 0\n").unwrap();
+    e.mount();
+    assert!(clean(&e, &[]).contains("画像: 1 枚"));
+    assert_eq!(trash(&e).len(), 1, "--apply がなければ消さない");
+    assert!(clean(&e, &["--apply"]).contains("1 枚（0.0 MB）を消しました"));
+    assert_eq!(trash(&e).len(), 0);
+    save(&e, 23);
+    e.stop("-TERM");
+    assert_eq!(
+        (tags(&e, "a.png"), trash(&e).len()),
+        (vec!["A".into(), "残る".into()], 1)
+    );
+}

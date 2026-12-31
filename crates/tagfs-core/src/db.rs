@@ -19,7 +19,7 @@ use crate::names::{caseless, fold};
 use crate::similar::{Compared, Known, Looks, hash_bytes, hash_from};
 use crate::{Error, Result, TagName};
 
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 /// 版1
 const SCHEMA: &str = "
@@ -84,6 +84,25 @@ DROP INDEX IF EXISTS images_fold;
 ALTER TABLE images ADD COLUMN caseless TEXT NOT NULL DEFAULT '';
 CREATE INDEX images_caseless ON images (caseless);
 ";
+
+/// 上書き保存の前の画像の記録（版4で追加）。
+///
+/// 元の画像を消しても記録は残すので、`images` への参照にはしない。番号は使い回さないので、別の画像を指すことはない。
+const OVERWRITTEN: &str = "
+CREATE TABLE overwritten (
+    path TEXT PRIMARY KEY,          -- 元フォルダからの相対パス（区切りは /）
+    image_id INTEGER NOT NULL,      -- 上書きした画像
+    saved INTEGER NOT NULL          -- 上書きした時刻。ナノ秒
+) WITHOUT ROWID;
+";
+
+/// 上書き保存の前の画像1枚の記録。
+pub(crate) struct Overwritten {
+    pub path: String,
+    /// 上書きした画像の、今の場所。もうなければ `None`
+    pub image: Option<String>,
+    pub saved: i64,
+}
 
 /// DBに書く画像1枚分。
 pub(crate) struct Record {
@@ -193,8 +212,11 @@ impl Db {
             if version < 2 {
                 tx.execute_batch(SIMILAR)?;
             }
-            tx.execute_batch(CASELESS)?;
-            fill_caseless(&tx)?;
+            if version < 3 {
+                tx.execute_batch(CASELESS)?;
+                fill_caseless(&tx)?;
+            }
+            tx.execute_batch(OVERWRITTEN)?;
             tx.pragma_update(None, "user_version", VERSION)?;
             tx.commit()?;
         }
@@ -249,6 +271,30 @@ impl Db {
 
     pub(crate) fn transaction(&mut self) -> Result<Tx<'_>> {
         Ok(Tx(self.conn.transaction()?))
+    }
+
+    pub(crate) fn overwritten(&self) -> Result<Vec<Overwritten>> {
+        let mut q = self.conn.prepare(
+            "SELECT o.path, i.path, o.saved FROM overwritten o LEFT JOIN images i ON i.id = o.image_id ORDER BY o.path",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok(Overwritten {
+                path: r.get(0)?,
+                image: r.get(1)?,
+                saved: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 上書き保存の前の画像の記録を消す。
+    pub(crate) fn forget_overwritten(&mut self, paths: &[String]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for p in paths {
+            tx.prepare_cached("DELETE FROM overwritten WHERE path = ?1")?
+                .execute([p])?;
+        }
+        Ok(tx.commit()?)
     }
 
     /// 控えてある XMP 全体。
@@ -644,6 +690,14 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// 上書き保存の前の画像を `path` に残したことを記録する。
+    pub fn add_overwritten(&self, path: &Path, id: ImageId, saved: i64) -> Result<()> {
+        self.0
+            .prepare_cached("INSERT INTO overwritten VALUES (?1, ?2, ?3)")?
+            .execute(params![db_path(path), id, saved])?;
+        Ok(())
+    }
+
     /// ファイルへの書き込み待ちにする。
     pub fn queue_write(&self, id: ImageId) -> Result<()> {
         self.0
@@ -670,6 +724,6 @@ fn fill_caseless(tx: &Transaction) -> Result<()> {
 }
 
 /// OSによらず `/` 区切りにする。UTF-8 でないパスは走査の時点で除いてある。
-fn db_path(path: &Path) -> String {
+pub(crate) fn db_path(path: &Path) -> String {
     path.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("/")
 }

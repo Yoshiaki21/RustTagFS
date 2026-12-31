@@ -195,6 +195,10 @@ pub fn isolate(c: &mut Command, data: &Path) {
     }
     // 失敗させるテストの通知を、利用者の画面に出さない
     c.env("RUSTTAGFS_NO_NOTICE", "1");
+    // Linux のゴミ箱は XDG_DATA_HOME の中なので、`data` にできる。Windows では、利用者のごみ箱に入れない
+    if cfg!(windows) {
+        c.env("RUSTTAGFS_NO_RECYCLE", "1");
+    }
 }
 
 pub fn names(path: &Path) -> Vec<String> {
@@ -238,8 +242,14 @@ pub fn log(e: &Env) -> String {
     logs.map(|n| fs::read_to_string(dir.join(n)).unwrap()).collect()
 }
 
+/// 消した画像と、上書き保存の前の画像。
 pub fn trash(e: &Env) -> Vec<PathBuf> {
-    files(e, ".trash")
+    let mut out = files(e, ".trash");
+    if cfg!(not(windows)) {
+        let bin = e.dir.path().join("data/Trash/files");
+        out.extend(fs::read_dir(bin).into_iter().flatten().map(|f| f.unwrap().path()));
+    }
+    out
 }
 
 pub fn errno(r: std::io::Result<()>) -> i32 {

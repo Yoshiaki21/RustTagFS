@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc};
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use tagfs_core::{Watcher, Writers};
+use tagfs_core::{Cleaner, Watcher, Writers};
 use tagfs_fuse::Mounted;
 use tracing::error;
 
@@ -62,6 +62,7 @@ pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), Str
             }
         }
     });
+    let cleaner = Cleaner::start(&library, config.trash.age());
     announce(&source, &mount_point, &report);
     let receiving = library.clone();
     std::thread::spawn(move || {
@@ -73,6 +74,7 @@ pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), Str
     // 書き込み中のソフトだけは待つ。途中で切ると、そのデータが使えなくなる
     library.wait_uploads();
     library.close_uploads();
+    cleaner.finish();
     if let Some(w) = watcher {
         w.finish();
     }

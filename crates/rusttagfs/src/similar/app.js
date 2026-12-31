@@ -119,7 +119,7 @@ async function load() {
   $("prev").disabled = page === 0;
   $("next").disabled = page + 1 >= data.pages;
   $("note").textContent = items.length
-    ? "残さない画像のタグは残す画像に付け、残さない画像は .trash フォルダへ移します。「後で決める」は、次のページに進むか、もう一度開くと、また出ます。"
+    ? "残さない画像のタグは残す画像に付け、残さない画像はゴミ箱へ移します。「後で決める」は、次のページに進むか、もう一度開くと、また出ます。"
     : "この分類の組はありません。";
   $("pairs").replaceChildren(...items.map(card));
   buttons();
@@ -169,7 +169,7 @@ $("prev").onclick = () => go(() => page--);
 $("next").onclick = () => go(() => page++);
 $("all").onclick = () => {
   const list = items.filter((i) => !i.later);
-  if (confirm(`このページの ${list.length} 組で、緑の枠の画像を残し、もう片方を .trash へ移します。よろしいですか？`)) {
+  if (confirm(`このページの ${list.length} 組で、緑の枠の画像を残し、もう片方をゴミ箱へ移します。よろしいですか？`)) {
     decide(list.map((item) => ({ item, action: "one" })));
   }
 };

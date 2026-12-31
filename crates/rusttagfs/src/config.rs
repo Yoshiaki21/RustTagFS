@@ -3,6 +3,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -14,6 +15,7 @@ pub struct Config {
     pub exiftool: PathBuf,
     pub log: Log,
     pub similar: Similar,
+    pub trash: Trash,
 }
 
 /// 似た画像の判定の境目。
@@ -28,6 +30,21 @@ pub struct Similar {
     pub shift: f32,
 }
 
+/// `.trash/` の片付け。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Trash {
+    /// 上書き保存の前の画像を残す日数。0なら自動では消さない
+    pub overwritten_days: u32,
+}
+
+impl Trash {
+    /// これより古いものを消す。`None` なら自動では消さない。
+    pub fn age(self) -> Option<Duration> {
+        (self.overwritten_days > 0).then(|| Duration::from_secs(u64::from(self.overwritten_days) * 24 * 60 * 60))
+    }
+}
+
 /// ログファイルに書くもの。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -36,7 +53,7 @@ pub struct Log {
     pub duplicates: bool,
     /// ExifTool で書いたこと
     pub exiftool: bool,
-    /// ファイル操作の細かい記録。偽でも、`.trash/` への移動など大事なものは残す
+    /// ファイル操作の細かい記録。偽でも、ゴミ箱への移動など大事なものは残す
     pub operations: bool,
     /// 警告とエラー
     pub errors: bool,
@@ -48,6 +65,7 @@ impl Default for Config {
             exiftool: "exiftool".into(),
             log: Log::default(),
             similar: Similar::default(),
+            trash: Trash::default(),
         }
     }
 }
@@ -59,6 +77,12 @@ impl Default for Similar {
             max: 13.0,
             shift: 7.0,
         }
+    }
+}
+
+impl Default for Trash {
+    fn default() -> Self {
+        Self { overwritten_days: 7 }
     }
 }
 
@@ -102,6 +126,8 @@ mod tests {
         let c = Config::load(None, &path).unwrap();
         assert_eq!(c.exiftool, Path::new("/opt/exiftool"));
         assert!(c.log.operations && c.log.errors);
+        assert_eq!(c.trash.age(), Some(Duration::from_secs(604_800)));
+        assert_eq!(Trash { overwritten_days: 0 }.age(), None, "0なら自動では消さない");
         fs::write(&path, "[log]\noperation = true\n").unwrap();
         assert!(Config::load(None, &path).unwrap_err().contains("operation"));
     }

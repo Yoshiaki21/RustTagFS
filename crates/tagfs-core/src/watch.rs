@@ -19,7 +19,7 @@ use crate::index::{Image, ImageId};
 use crate::library::{decide, pair_moves};
 use crate::ops::{Change, OpError};
 use crate::queue::{ImageLock, SETTLE, is_recent};
-use crate::scan::{Found, find, real_path, scan_dir};
+use crate::scan::{Found, find, is_os_trash, real_path, scan_dir};
 use crate::{Library, Node, TRASH_DIR, WORK_DIR, names};
 
 type Result<T> = std::result::Result<T, OpError>;
@@ -102,7 +102,7 @@ impl Watcher {
 fn place(root: &Path, path: &Path) -> Option<PathBuf> {
     let path = path.strip_prefix(root).ok()?;
     let first = path.iter().next();
-    let own = first.is_some_and(|n| n == TRASH_DIR || n == WORK_DIR);
+    let own = first.is_some_and(|n| n == TRASH_DIR || n == WORK_DIR) || path.iter().any(is_os_trash);
     let temporary = path
         .file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with(TEMP_PREFIX));
@@ -692,6 +692,8 @@ mod tests {
         for p in [
             "/元/.trash/2026/a.png",
             "/元/.rusttagfs/staging/x",
+            "/元/.Trash-1000/files/a.png",
+            "/元/$RECYCLE.BIN/S-1/$R1.png",
             &temporary,
             "/外/a.png",
         ] {

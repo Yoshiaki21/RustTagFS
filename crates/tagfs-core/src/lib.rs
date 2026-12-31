@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+mod clean;
 mod db;
 mod index;
 mod library;
@@ -16,9 +17,10 @@ mod upload;
 mod view;
 mod watch;
 
+pub use clean::{Cleaner, Keep, Old, check_overwritten, remove_overwritten};
 pub use db::{Db, backup as backup_db, copy as copy_db};
 pub use index::{Folder, Image, ImageId, Index, TagId};
-pub use library::{Library, Listener, StartReport};
+pub use library::{Library, Listener, Recycler, StartReport};
 pub use ops::OpError;
 pub use queue::Writers;
 pub use scan::is_target;
@@ -32,8 +34,10 @@ pub use watch::Watcher;
 pub const WORK_DIR: &str = ".rusttagfs";
 /// DBのファイル名
 pub const DB_FILE: &str = "tagfs.db";
-/// 削除した画像の移動先
+/// 上書き保存の前の画像と、OSのゴミ箱に入れられなかった画像の移動先
 pub const TRASH_DIR: &str = ".trash";
+/// `TRASH_DIR` の中の、上書き保存の前の画像の置き場所
+pub const OVERWRITTEN_DIR: &str = "上書き前";
 
 /// この元フォルダのDB・控え・二重起動を防ぐ印を置く場所。
 ///
