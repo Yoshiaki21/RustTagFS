@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "rusttagfs"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "blake3",
@@ -1780,7 +1780,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "tagfs-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "flate2",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "tagfs-fuse"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "fuser",
  "libc",
@@ -1812,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "tagfs-meta"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "brotli-decompressor",
@@ -1825,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "tagfs-similar"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "image",
  "jxl-oxide",
@@ -1838,7 +1838,7 @@ dependencies = [
 
 [[package]]
 name = "tagfs-winfsp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "tagfs-core",
  "tracing",

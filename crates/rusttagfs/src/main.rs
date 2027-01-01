@@ -152,7 +152,10 @@ fn run(args: Args) -> Result<Option<String>, String> {
     let result = match args.command {
         Command::Mount {
             source, mount_point, ..
-        } => mount::run(&source, &mount_point, &config),
+        } => {
+            tracing::info!("RustTagFS {}", env!("CARGO_PKG_VERSION"));
+            mount::run(&source, &mount_point, &config)
+        }
         #[cfg(windows)]
         Command::Unmount { drive } => mount::stop(&drive),
         Command::Migrate {
