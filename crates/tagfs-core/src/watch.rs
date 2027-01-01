@@ -16,7 +16,7 @@ use tagfs_meta::{MetaError, Metadata, TEMP_PREFIX, check, read_metadata};
 use tracing::{debug, error, info, warn};
 
 use crate::index::{ImageId, NEW, Names};
-use crate::library::{decide, pair_moves};
+use crate::library::{Before, decide, pair_moves};
 use crate::ops::{Change, OpError};
 use crate::queue::{ImageLock, SETTLE, is_recent};
 use crate::scan::{Found, find, is_os_trash, real_path, scan_dir};
@@ -385,6 +385,7 @@ impl Library {
             let waiting = self.queue.is_waiting(id);
             // 前は途中までしか書かれておらず読めなかったなら、編集ではなく、書き終わっただけとみなす
             let unread = !waiting && old.is_untagged() && db.info(id)?.is_none();
+            let before = Before::load(&db, id)?;
             let mut tags = Vec::new();
             let tx = db.transaction()?;
             let known = if unread {
@@ -399,6 +400,10 @@ impl Library {
                 }
                 Ok(id)
             })?;
+            // 書き終わっただけの画像は、絵が変わったのではない
+            if !unread {
+                before.redate(&old, &mut record, &self.root().join(&old.path));
+            }
             // この回で新しくできたタグのフォルダには、まだ何もないので、重なることもない
             Names::new(&self.index()).settle(id, &mut record.image, Some(&old));
             tx.put(Some(id), &record)?;

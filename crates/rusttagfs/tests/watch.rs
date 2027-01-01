@@ -187,6 +187,21 @@ fn 外部での編集で消えたタグを書き戻す() {
     fs::write(e.src("a.png"), &edited).unwrap();
     until("もう一度書き戻す", || subjects(&e, "a.png") == ["A"]);
     assert_eq!(body_hash(&e.src("a.png")).unwrap(), hash);
+    // 絵が変わったら、見せる更新日時も変わる。変わらないと、OS が古いサムネイルを使い続ける
+    let time = || {
+        let shown = fs::metadata(e.mnt("タグあり/A/a.png")).unwrap().modified().unwrap();
+        shown.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos() as i64
+    };
+    let before = time();
+    fs::write(e.src("a.png"), png(90, 60, 23, 8192, &[])).unwrap();
+    until("日時が変わる", || {
+        time() / 1_000_000_000 != before / 1_000_000_000
+    });
+    until("ファイルにも書く", || {
+        // Windows の時刻は100ナノ秒単位
+        let date = read_metadata(&e.src("a.png")).ok().and_then(|m| m.image_date);
+        date.is_some_and(|d| d / 100 == time() / 100)
+    });
     // 印があれば、ファイルのタグに従う。タグを外した画像に古いタグは戻らない
     fs::write(e.src("a.png"), image(22, &[], true)).unwrap();
     shows(&e, "タグあり/A", &["b.png"]);

@@ -5,7 +5,7 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tagfs_core::{Attr, Library, Node, OpError, OpenFile, OpenMark};
+use tagfs_core::{Attr, FolderId, Library, Node, OpError, OpenFile, OpenMark};
 use tracing::{debug, error};
 use windows::Win32::Foundation::{
     HLOCAL, LocalFree, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
@@ -217,7 +217,13 @@ impl TagFs {
         info.last_access_time = time;
         info.last_write_time = time;
         info.change_time = time;
-        info.index_number = node.number().unwrap_or(0);
+        // エクスプローラーはサムネイルをこの番号で見分ける。同じ画像なら、どのフォルダでも同じものを使わせる。
+        // 操作の対象は開いたときの場所で決めるので、番号が同じでも取り違えない
+        let shared = match node {
+            Node::Image(_, id) => Node::Image(FolderId::Untagged, id),
+            n => n,
+        };
+        info.index_number = shared.number().unwrap_or(0);
         info.hard_links = 0;
         info.ea_size = 0;
         Ok(())

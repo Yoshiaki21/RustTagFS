@@ -52,6 +52,23 @@ fn wait(e: &Env, folder: &str, want: &[&str]) {
     });
 }
 
+#[cfg(windows)]
+fn file_number(path: &std::path::Path) -> u64 {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+    };
+    let mut options = fs::File::options();
+    // フォルダも開けるようにする
+    let options = options.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
+    let file = options.open(path).unwrap();
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: 開いているファイルのハンドルと、書き込める構造体を渡している
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.unwrap();
+    u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow)
+}
+
 #[test]
 fn 決めたフォルダを見せる() {
     let mut e = setup();
@@ -75,6 +92,18 @@ fn 決めたフォルダを見せる() {
         inodes.sort_unstable();
         inodes.dedup();
         assert_eq!(inodes.len(), 4);
+    }
+    // Windows では同じにする。エクスプローラーに、1つのサムネイルをどのフォルダでも使わせるため
+    #[cfg(windows)]
+    {
+        let number = |p: &str| file_number(&e.mnt(p));
+        let a = number("タグあり/イラスト/a.png");
+        for p in ["絵/a.png", "別/絵/a.png", "両方/a.png", "絵/魔法少女/a.png"] {
+            assert_eq!(number(p), a, "{p}");
+        }
+        assert_ne!(number("絵/魔法少女/b.png"), a);
+        assert_ne!(number("両方/b.png"), number("両方/b (2).png"));
+        assert_ne!(number("絵"), number("別/絵"), "フォルダは別");
     }
     // フォルダの作成・改名・削除は断る
     let m = |p: &str| e.mnt(p);

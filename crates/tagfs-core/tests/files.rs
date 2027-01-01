@@ -6,11 +6,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tagfs_core::migrate::{self, Map};
 use tagfs_core::{
-    Cleaner, Db, FolderId, Keep, Library, Node, Recycler, TAGGED, UNTAGGED, Writers, check_overwritten,
+    Attr, Cleaner, Db, FolderId, Keep, Library, Node, Recycler, TAGGED, UNTAGGED, Writers, check_overwritten,
     remove_overwritten,
 };
 use tagfs_meta::testimg::{jpeg, jxl_box, jxl_codestream, jxl_container, png, png_chunk};
@@ -172,6 +172,92 @@ fn タグの付け替えと上書き保存がファイルに届く() {
     let trash = trashed(&root);
     assert_eq!(trash.len(), 2);
     assert!(trash.iter().any(|p| body_hash(p).unwrap() == old), "前の画像が残る");
+}
+
+/// 見せる更新日時が同じだと、OS は古いサムネイルを使い続ける。
+#[test]
+fn 絵が変わったときだけ更新日時が新しくなる() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.png"), png(60, 40, 1, 500, &[])).unwrap();
+    let db = dir.path().join("tagfs.db");
+    let open = || Arc::new(Library::open(&root, &db, Path::new("/存在しない/exiftool")).unwrap().0);
+    let time = |library: &Library, node| match library.attr(node) {
+        Some(Attr::Image { mtime, .. }) => mtime,
+        _ => panic!("画像がない"),
+    };
+    let second = |t: i64| t / 1_000_000_000;
+    let file = root.join("海/a.png");
+    let recorded = || read_metadata(&file).unwrap().image_date.unwrap();
+
+    let library = open();
+    let writers = Writers::start(&library);
+    let tagged = library.lookup(Node::Root, TAGGED).unwrap();
+    let sea = library.create_folder(tagged, "海").unwrap();
+    let untagged = library.lookup(Node::Root, UNTAGGED).unwrap();
+    let mut shown = time(&library, library.lookup(untagged, "a.png").unwrap());
+    library.rename(untagged, "a.png", sea, "a.png").unwrap();
+    library.wait_writes();
+    let image = library.lookup(sea, "a.png").unwrap();
+    assert_eq!(
+        (time(&library, image), recorded()),
+        (shown, shown),
+        "タグを付けても変わらない"
+    );
+
+    let save = |data: &[u8]| {
+        let file = library.open_file(image, true, 1).unwrap();
+        file.set_len(0).unwrap();
+        file.write_at(data, 0).unwrap();
+        file.flush().unwrap();
+        drop(file);
+        library.wait_writes();
+    };
+    // 続けて上書きしても、秒まで変わる
+    for seed in 2..5 {
+        save(&png(30, 20, seed, 300, &[]));
+        let now = time(&library, image);
+        assert_ne!(second(now), second(shown), "{seed}");
+        assert_eq!(recorded(), now, "ファイルにも書く");
+        shown = now;
+    }
+    save(&png(30, 20, 4, 300, &[prompt()]));
+    assert_eq!(time(&library, image), shown, "絵が同じなら変わらない");
+
+    // 外部で編集された後、監視が気づく前にタグを書くとき
+    // 保存されたばかりの画像には2秒間書かないので、前に保存したことにする
+    let edit = |data: &[u8], ago: u64| {
+        fs::write(&file, data).unwrap();
+        let time = SystemTime::now() - Duration::from_secs(ago);
+        let file = fs::File::options().write(true).open(&file).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    edit(&png(31, 20, 5, 300, &[]), 90);
+    let hill = library.create_folder(tagged, "山").unwrap();
+    library.rename(sea, "a.png", hill, "a.png").unwrap();
+    library.wait_writes();
+    let image = library.lookup(hill, "a.png").unwrap();
+    assert_ne!(second(time(&library, image)), second(shown));
+    shown = time(&library, image);
+    assert_eq!(recorded(), shown);
+    assert_eq!(writers.finish(), 0);
+    drop(library);
+
+    // 止まっている間の編集。1回目はメタデータだけ、2回目は絵も変える
+    for (width, ago, same) in [(31, 60, true), (32, 30, false)] {
+        edit(&png(width, 20, 5, 300, &[prompt()]), ago);
+        let library = open();
+        let writers = Writers::start(&library);
+        library.wait_writes();
+        let tagged = library.lookup(Node::Root, TAGGED).unwrap();
+        let hill = library.lookup(tagged, "山").unwrap();
+        let now = time(&library, library.lookup(hill, "a.png").unwrap());
+        assert_eq!(second(now) == second(shown), same, "幅 {width}");
+        assert_eq!(recorded(), now);
+        shown = now;
+        assert_eq!(writers.finish(), 0);
+    }
 }
 
 /// 決めたとおりに振る舞うゴミ箱。

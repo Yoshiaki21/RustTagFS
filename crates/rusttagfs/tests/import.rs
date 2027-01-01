@@ -435,6 +435,9 @@ fn 上書き保存() {
     until("元の中身に戻る", || {
         fs::read(e.mnt("タグあり/A/a.png")).unwrap() == good
     });
+    let time = || fs::metadata(e.mnt("タグあり/A/a.png")).unwrap().modified().unwrap();
+    let new_time = time();
+    assert_ne!(new_time, old_time, "絵が変わったら、日時も変わる");
     // 開いただけ・触っただけでは差し替えない
     drop(File::options().write(true).open(e.mnt("タグあり/A/a.png")).unwrap());
     // 自分自身や同じ画像へのコピーでも差し替えない
@@ -442,10 +445,7 @@ fn 上書き保存() {
     let _ = sh(&e, "cp A/a.png 残る/a.png");
     #[cfg(windows)]
     let _ = fs::copy(e.mnt("タグあり/A/a.png"), e.mnt("タグあり/残る/a.png"));
-    assert_eq!(
-        fs::metadata(e.mnt("タグあり/A/a.png")).unwrap().modified().unwrap(),
-        old_time
-    );
+    assert_eq!(time(), new_time);
     e.stop("-TERM");
     let after = fs::read(e.src("a.png")).unwrap();
     assert_eq!(trash(&e).len(), 2);

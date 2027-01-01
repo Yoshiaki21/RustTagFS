@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuar
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
-use tagfs_meta::{Format, Metadata, Writer, XmpKind, read_metadata};
+use tagfs_meta::{Format, ImageInfo, Metadata, Writer, XmpKind, body_hash, read_metadata};
 use tracing::{error, info, warn};
 
 use crate::db::{Db, Loaded, Record};
@@ -180,6 +180,10 @@ impl Library {
         if !(todo.is_empty() && moves.is_empty() && missing.is_empty() && clashes.is_empty()) {
             report.removed = missing.len();
             report.moved = moves.len();
+            let before = todo
+                .iter()
+                .map(|t| t.old.map(|id| Before::load(&db, id)).transpose())
+                .collect::<Result<Vec<_>>>()?;
             let tx = db.transaction()?;
             for id in &missing {
                 tx.remove(*id)?;
@@ -199,7 +203,7 @@ impl Library {
                     settling.push((Some(id), Settle::Moved(i.moved_to(&path))));
                 }
             }
-            for (t, meta) in todo.into_iter().zip(read) {
+            for ((t, meta), before) in todo.into_iter().zip(read).zip(before) {
                 let old = t.old.and_then(|id| images.get(&id).map(|i| (id, i)));
                 let meta = meta
                     .inspect_err(|e| {
@@ -214,13 +218,17 @@ impl Library {
                 let known = old
                     .map(|(id, i)| Ok::<_, Error>((i, tx.was_managed(id)?)))
                     .transpose()?;
-                let (record, restore) = decide(t.found, known, waiting, meta, |tag| {
+                let (mut record, restore) = decide(t.found, known, waiting, meta, |tag| {
                     let (id, new) = tx.tag(tag)?;
                     if new {
                         tag_rows.push((id, tag.as_str().to_owned(), tag.key()));
                     }
                     Ok(id)
                 })?;
+                let path = root.join(&record.image.path);
+                if let (Some((_, old)), Some(before)) = (old, before) {
+                    before.redate(old, &mut record, &path);
+                }
                 match old {
                     Some(_) => report.changed += 1,
                     None => report.added += 1,
@@ -520,6 +528,59 @@ pub(crate) fn is_label(name: &str, file: &str) -> bool {
         && Format::from_extension(name) == Format::from_extension(file)
 }
 
+/// 絵が変わった画像で、新しく見せる更新日時。
+///
+/// OS は、更新日時が同じなら古いサムネイルを使い続ける。Dolphin は秒までしか比べないので、秒が必ず変わるようにする。
+pub(crate) fn fresh_time(time: i64, shown: i64) -> i64 {
+    const SECOND: i64 = 1_000_000_000;
+    match time.div_euclid(SECOND) == shown.div_euclid(SECOND) {
+        true => shown.saturating_add(SECOND),
+        false => time,
+    }
+}
+
+/// 外部で編集される前の、画像の記録。読み直した結果をDBに書くと消えるので、その前に取っておく。
+#[derive(Clone, Copy)]
+pub(crate) struct Before {
+    info: Option<ImageInfo>,
+    hash: Option<[u8; 32]>,
+}
+
+impl Before {
+    pub fn load(db: &Db, id: ImageId) -> Result<Self> {
+        Ok(Self {
+            info: db.info(id)?,
+            hash: db.hash(id)?,
+        })
+    }
+
+    /// 絵が変わったか。タグなどのメタデータだけの変更では偽になる。確かめられなければ偽。
+    pub fn is_redrawn(&self, now: &ImageInfo, path: &Path) -> bool {
+        match (self.info, self.hash) {
+            (None, _) => false,
+            (Some(info), _) if info != *now => true,
+            (_, None) => false,
+            (_, hash) => body_hash(path).is_ok_and(|h| h.is_some() && h != hash),
+        }
+    }
+
+    /// 外部で絵が変わった画像の、見せる更新日時を新しくする。
+    ///
+    /// このためだけにファイルへ書くことはしない。書き込み待ちの間はDBのタグを正とするので、続けて外部で変えたタグを
+    /// 失うため。次にタグを書くときに一緒に書く。それまでは、ファイルの日時のほうが古い。
+    pub fn redate(&self, old: &Image, record: &mut Record, path: &Path) {
+        // 日時の記録がなければ、ファイルの更新日時を見せている
+        let (Some(info), Some(known), Some(found)) = (&record.info, old.image_date, record.image.image_date) else {
+            return;
+        };
+        record.image.image_date = Some(match self.is_redrawn(info, path) {
+            true if found > known => fresh_time(found, known),
+            true => fresh_time(record.image.mtime, known),
+            false => found.max(known),
+        });
+    }
+}
+
 /// 読み取った内容とDBの記録から、画像の新しい状態を決める（指示書7章と docs/決定事項.md）。
 /// 名前がほかの画像と重ならないようにするのは、呼び出し側で行うこと。
 /// `old` は、前の記録と、そのとき印があったか。2つ目の戻り値が真なら、DBの内容をファイルへ書き戻す必要がある。
@@ -590,4 +651,40 @@ pub(crate) fn decide(
         },
         false,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tagfs_meta::testimg::{png, png_chunk};
+
+    #[test]
+    fn 新しい日時は秒まで変わる() {
+        const S: i64 = 1_000_000_000;
+        assert_eq!(fresh_time(7 * S + 5, 5 * S), 7 * S + 5);
+        assert_eq!(fresh_time(3 * S, 5 * S), 3 * S, "前の日時より古くてもよい");
+        assert_eq!(fresh_time(5 * S + 9, 5 * S + 1), 6 * S + 1);
+        assert_eq!(fresh_time(-1, -S), -S + S, "1970年より前");
+    }
+
+    #[test]
+    fn 絵の変化を見分ける() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        let write = |seed, text: &[u8]| {
+            std::fs::write(&path, png(20, 10, seed, 300, &[png_chunk(b"tEXt", text)])).unwrap();
+            read_metadata(&path).unwrap().info
+        };
+        let info = write(1, b"a\0b");
+        let known = Before {
+            info: Some(info),
+            hash: body_hash(&path).unwrap(),
+        };
+        assert!(!known.is_redrawn(&write(1, b"a\0long text"), &path));
+        let other = write(2, b"a\0b");
+        assert_eq!(other, info, "ハッシュを比べないと分からない");
+        assert!(known.is_redrawn(&other, &path));
+        assert!(!Before { hash: None, ..known }.is_redrawn(&other, &path));
+        assert!(!Before { info: None, ..known }.is_redrawn(&other, &path));
+    }
 }

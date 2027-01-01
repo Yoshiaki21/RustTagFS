@@ -172,6 +172,27 @@ fn 印のあるファイルはファイルのタグを正とする() {
 }
 
 #[test]
+fn 外部で絵が変わると日時も変わる() {
+    let e = Env::new();
+    let date = |lib: &Library| lib.index().images().next().unwrap().1.image_date.unwrap();
+    e.write("a.png", &image(1, &["海"], true));
+    let first = date(&e.open().0);
+    // どのファイルにも、同じ日時が書いてある
+    e.write("a.png", &image(2, &["海"], true));
+    let second = date(&e.open().0);
+    assert_ne!(first / 1_000_000_000, second / 1_000_000_000);
+    assert_eq!(
+        e.sql("SELECT 'x' FROM pending_writes").len(),
+        0,
+        "ファイルのタグを正としたままにする"
+    );
+    // ファイルには前の日時が残っているが、タグだけの変更で前の日時に戻さない
+    e.write("a.png", &image(2, &["山"], true));
+    let (lib, _) = e.open();
+    assert_eq!((date(&lib), tagged(&lib, "山")), (second, vec!["a.png".to_owned()]));
+}
+
+#[test]
 fn 編集で消えたタグはDBから戻す() {
     let e = Env::new();
     e.write("a.png", &image(1, &["海", "a:b"], true));

@@ -14,6 +14,7 @@ use tracing::{debug, error, warn};
 
 use crate::db::{Db, FileState};
 use crate::index::{Image, ImageId};
+use crate::library::{Before, fresh_time};
 use crate::ops::OpError;
 use crate::scan::{mtime_nanos, real_path};
 use crate::tags::folder_name;
@@ -468,7 +469,7 @@ impl Library {
         if placing && let Err(e) = self.place_image(id) {
             warn!("画像 {id} をタグのフォルダへ移せません。元の場所に残します: {e}");
         }
-        let (number, image, labels, backup) = {
+        let (number, image, labels, backup, before) = {
             // DBのロックを持つ間に番号とタグを読むので、番号とタグの組が食い違わない
             let db = self.db();
             let Some(number) = self.queue.number(id) else {
@@ -478,7 +479,7 @@ impl Library {
                 return Ok(false);
             };
             let labels = self.labels(&db, id, &image)?;
-            (number, image, labels, db.xmp(id)?)
+            (number, image, labels, db.xmp(id)?, Before::load(&db, id)?)
         };
         let path = self.root().join(&image.path);
         let found = match std::fs::metadata(&path) {
@@ -491,18 +492,23 @@ impl Library {
         };
         let mtime = mtime_nanos(&found)?;
         let external = (found.len(), mtime) != (image.size, image.mtime);
+        let mut date = image.shown_time();
         if external {
             if is_recent(mtime) {
                 self.queue.hold(id, SETTLE);
                 return Ok(false);
             }
             // 保存の途中で止まった画像には書かない
-            check(&path)?;
+            let meta = check(&path)?;
+            // ここで書くと、監視のスレッドは外部での変更に気づかない
+            if before.is_redrawn(&meta.info, &path) {
+                date = fresh_time(mtime, date);
+            }
         }
         let to = TagUpdate {
             subjects: &labels.subjects,
             names: &labels.names,
-            image_date: image.shown_time(),
+            image_date: date,
             backup: backup.as_deref(),
             always_restore: false,
         };
@@ -511,6 +517,18 @@ impl Library {
         {
             // 索引は、DBのロックを取ってから変える。取らないと、同時に来た操作が古い大きさで上書きしてしまう
             let mut db = self.db();
+            if date != image.shown_time() {
+                // 条件の中で借りると、索引を変えるときまで持ち続けて固まる
+                let now = self.index().image(id).cloned();
+                // 書いている間に、ほかの操作で日時が決まっていれば、そちらを使う
+                if let Some(mut now) = now.filter(|i| i.image_date == image.image_date) {
+                    now.image_date = Some(date);
+                    let tx = db.transaction()?;
+                    tx.change(id, &now, false)?;
+                    tx.commit()?;
+                    self.index_mut().put(id, now);
+                }
+            }
             self.index_mut().rewritten(id, size, mtime);
             let done = self.queue.number(id) == Some(number);
             let state = FileState {

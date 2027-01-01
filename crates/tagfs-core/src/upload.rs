@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::db::Record;
 use crate::index::{Image, ImageId, Names, file_name};
-use crate::library::is_label;
+use crate::library::{fresh_time, is_label};
 use crate::ops::{Change, OpError, Result};
 use crate::scan::{mtime_nanos, now_nanos};
 use crate::{Attr, Entry, FolderId, Library, Node, OVERWRITTEN_DIR, WORK_DIR, is_target, names};
@@ -976,11 +976,17 @@ impl Library {
             let db = self.db();
             (self.labels(&db, id, &image)?, db.xmp(id)?)
         };
+        // 絵が変わったら、見せる更新日時も変える。同じままだと、OS が古いサムネイルを使い続けるため
+        let same = matches!((body_hash(&path), body_hash(&u.path)), (Ok(Some(a)), Ok(Some(b))) if a == b);
+        let date = match same {
+            true => time.unwrap_or(image.shown_time()),
+            false => fresh_time(time.unwrap_or_else(now_nanos), image.shown_time()),
+        };
         let old = read_metadata(&path).ok().and_then(|m| m.xmp).or(backup);
         let update = TagUpdate {
             subjects: &labels.subjects,
             names: &labels.names,
-            image_date: time.unwrap_or(image.shown_time()),
+            image_date: date,
             backup: old.as_deref(),
             always_restore: true,
         };
@@ -1005,7 +1011,7 @@ impl Library {
         let new = Image {
             size: found.len(),
             mtime: mtime_nanos(&found)?,
-            image_date: Some(time.unwrap_or(image.shown_time())),
+            image_date: Some(date),
             ..image
         };
         let nodes = new.nodes(id);

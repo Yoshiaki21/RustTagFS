@@ -80,7 +80,8 @@
 | 仮想フォルダの見え方（一覧・検索・属性） | `crates/tagfs-core/src/view.rs` |
 | FUSE の呼び出しの受け口（引数とエラーの変換だけ）、カーネルへの通知 / マウントの設定 | `crates/tagfs-fuse/src/{fs,lib}.rs` |
 | 開いたままの Dolphin の表示を更新させる | `crates/tagfs-fuse/src/refresh.rs` |
-| inode などの番号の決め方 | `crates/tagfs-core/src/view.rs`（`Node::number`） |
+| inode などの番号の決め方（Windows に見せる番号は `tagfs-winfsp/src/fs.rs` の `fill`） | `crates/tagfs-core/src/view.rs`（`Node::number`） |
+| 絵が変わったかの判定と、見せる更新日時（`Before`、`fresh_time`） | `crates/tagfs-core/src/library.rs` |
 | WinFsp の呼び出しの受け口 / マウントの設定 / 開いたままのエクスプローラーの表示を更新させる | `crates/tagfs-winfsp/src/{fs,lib,notify}.rs` |
 | 取り込みと起動の失敗を Windows の通知で知らせる | `crates/rusttagfs/src/notice.rs` |
 | `unmount` とログオフの合図 / 画面なしの起動（Windows） | `crates/rusttagfs/src/{session,background}.rs` |
@@ -102,6 +103,7 @@
 | 呼び出しを記録する調査用の仮想ドライブ / それを操作する台本 | `crates/tagfs-winfsp/examples/probe.rs`、`tools/investigate/windows/` |
 | 実物をマウントして、エクスプローラーと IrfanView の操作を確かめる（`-Real`） | `tools/investigate/windows/{explorer,irfanview}.ps1` |
 | 実物をマウントして、エクスプローラーのサムネイルと IrfanView の表示を確かめる | `tools/investigate/windows/mounted.ps1` |
+| サムネイルの仕様（共有と上書きの対策は実装済み。先に作る仕組みは案だけ）、CachyOS での始め方 | `docs/サムネイル仕様案.md` |
 | 現行版の仕様を確認する（読むだけ） | `/home/lucifar/GitHub/TagFS/` |
 
 ### 4. 設計方針・規約
@@ -159,7 +161,8 @@ DBの置き場所
 
 速度
 - `getattr` / `lookup` / `readdir` はメモリの索引だけで答える。ロック中にファイルやDBを触らない
-- inode は「フォルダ × 画像」ごとに別番号（同じだと rename をカーネルが無視する）
+- inode は「フォルダ × 画像」ごとに別番号（同じだと rename をカーネルが無視する）。Windows では画像ごとに同じ番号（エクスプローラーが番号でサムネイルを見分けるため、どのフォルダでも使い回せる）
+- 絵が変わったら、見せる更新日時を必ず変える（同じだと、OS が古いサムネイルを使い続ける）。タグだけの変更では変えない
 - Windows では開くだけならファイルに触らず、最初に読むときに開く（エクスプローラーが何百回も開くため）。書き込み待ちの画像だけは、大きさを合わせるため先に開く。ほかの画像は、読む前から書き換えを止めておく（`mark_open`）
 - 変更がなければ、2回目以降の起動で画像の中身を読まない
 
