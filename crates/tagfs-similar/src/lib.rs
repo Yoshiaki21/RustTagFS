@@ -5,6 +5,7 @@
 mod decode;
 #[cfg(any(test, feature = "testimg"))]
 pub mod testimg;
+mod thumb;
 
 use std::sync::LazyLock;
 
@@ -14,6 +15,7 @@ use rayon::prelude::*;
 
 pub use decode::{DecodeError, decode};
 pub use image;
+pub use thumb::{Look, look, thumbnail};
 
 /// 区画の1辺（画素）
 const BLOCK: u32 = 16;

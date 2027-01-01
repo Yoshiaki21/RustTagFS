@@ -43,7 +43,7 @@
 - 言語: Rust（edition 2024、1.96以上。`xmp_toolkit` 2系の要件）
 - 仮想FS: `fuser` 0.23（Linux）、`winfsp` 0.13（Windows。ビルドにも実行にも WinFsp 2.2 以降が要る。`migrate` と `similar` の実行には要らない）
 - DB: `rusqlite`（bundled、WAL）
-- 主要ライブラリ: `xmp_toolkit`、`blake3`、`image`、`jxl-oxide`、`axum`、`rayon`、`notify`、`tracing`、`clap`、`serde` + `toml`（使うフェーズで追加する）
+- 主要ライブラリ: `xmp_toolkit`、`blake3`、`image`、`jxl-oxide`、`moxcms`（色の変換。`image` が使うものと同じ）、`axum`、`rayon`、`notify`、`tracing`、`clap`、`serde` + `toml`（使うフェーズで追加する）
 - 外部コマンド: ExifTool（`-stay_open` 常駐。直接書けない構造のときの予備）
 
 ### 3. ディレクトリ構造 / Critical Paths（最重要）
@@ -90,8 +90,8 @@
 | OSごとに違う機能（空き容量・ブラウザ・終了の合図） | `crates/rusttagfs/src/system.rs` |
 | 設定の項目 / 見本 / 書くログの選び方 | `crates/rusttagfs/src/config.rs`、`docs/config.toml`、`crates/rusttagfs/src/log.rs` |
 | systemd ユーザーサービスの例 / タスクスケジューラの例 / 使い方と実測値 | `docs/rusttagfs.service`、`docs/rusttagfs-task.xml`、`README.md` |
-| 実際にマウントする結合テスト（表示 / 操作 / フォルダツリーと保存先 / 取り込みと上書き / 監視と設定 / 移行 / 似た画像 / 終了と画面なしの起動 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,tree,import,watch,migrate,similar,session,common/mod}.rs` |
-| 一覧 / タグ操作と取り込み（それぞれ Linux / Windows） / 移行の速度の計測 | `tools/bench/{list.sh,list.ps1,ops.py,ops.ps1,migrate.sh}` |
+| 実際にマウントする結合テスト（表示 / 操作 / フォルダツリーと保存先 / 取り込みと上書き / 監視と設定 / 移行 / 似た画像 / サムネイル / 終了と画面なしの起動 / 共通部分） | `crates/rusttagfs/tests/{mount,ops,tree,import,watch,migrate,similar,thumbs,session,common/mod}.rs` |
+| 一覧 / タグ操作と取り込み（それぞれ Linux / Windows） / 移行 / サムネイルの速度の計測 | `tools/bench/{list.sh,list.ps1,ops.py,ops.ps1,migrate.sh,thumbs.py}` |
 | Dolphin / Windows での手動確認の手順 | `docs/手動確認.md`、`docs/手動確認-windows.md` |
 | CachyOS と Windows で同じ元フォルダ（NTFS）を使う手動確認の手順 | `docs/手動確認-ntfs.md` |
 | 隔離したKDE環境で Dolphin を自動操作する | `tools/investigate/` |
@@ -103,7 +103,8 @@
 | 呼び出しを記録する調査用の仮想ドライブ / それを操作する台本 | `crates/tagfs-winfsp/examples/probe.rs`、`tools/investigate/windows/` |
 | 実物をマウントして、エクスプローラーと IrfanView の操作を確かめる（`-Real`） | `tools/investigate/windows/{explorer,irfanview}.ps1` |
 | 実物をマウントして、エクスプローラーのサムネイルと IrfanView の表示を確かめる | `tools/investigate/windows/mounted.ps1` |
-| サムネイルの仕様（共有と上書きの対策は実装済み。先に作る仕組みは案だけ）、CachyOS での始め方 | `docs/サムネイル仕様案.md` |
+| サムネイルの仕様と、Dolphin で確かめた結果（先に作る仕組みは、CachyOS だけ実装済み） | `docs/サムネイル仕様案.md` |
+| サムネイルを先に作る順番と休み方 / 縮小と色の変換 / 原本と Dolphin への配布 | `crates/tagfs-core/src/thumbs.rs`、`crates/tagfs-similar/src/thumb.rs`、`crates/rusttagfs/src/thumbs/linux.rs` |
 | 現行版の仕様を確認する（読むだけ） | `/home/lucifar/GitHub/TagFS/` |
 
 ### 4. 設計方針・規約
@@ -165,6 +166,12 @@ DBの置き場所
 - 絵が変わったら、見せる更新日時を必ず変える（同じだと、OS が古いサムネイルを使い続ける）。タグだけの変更では変えない
 - Windows では開くだけならファイルに触らず、最初に読むときに開く（エクスプローラーが何百回も開くため）。書き込み待ちの画像だけは、大きさを合わせるため先に開く。ほかの画像は、読む前から書き換えを止めておく（`mark_open`）
 - 変更がなければ、2回目以降の起動で画像の中身を読まない
+
+サムネイル（CachyOS）
+- 原本を `.rusttagfs/thumbs/` に1枚持ち、見える場所ごとに `~/.cache/thumbnails/` へ配る（Dolphin は場所ごとに持つため）。作れなくても、Dolphin が作るだけ
+- 索引を変えると `Feed` に知らせが入る。配るだけなら休まず、展開が要るものは操作から2秒待つ
+- `Thumb::Size` は書かない（タグを書くとファイルの大きさが変わり、使われなくなるため）。消すのは `Software=RustTagFS` のものだけ
+- 配ったものの一覧は PC ごとの記録に置く（DB は Windows と共用のため）
 
 タグの保存
 - XMP の `dc:subject` と `rusttagfs:{Managed,ImageDate,Names}` だけを書き換える。画像本体とほかのメタデータは1バイトも変えない。IPTC は書かない
@@ -239,7 +246,9 @@ cargo build && RUSTTAGFS=1 tools/investigate/dolphin.sh <作業フォルダ> <�
 - 画面なしの起動では、見えないコンソールを持たせる（まったくないと、ExifTool を起動するたびに画面が出る）
 - Windows は「ドライブが付いた・外れた」の知らせを1つずつ配るので、マウントを繰り返すテストの後は、数時間たまって遅れて届くことがある。届くと、同じ文字を開いているエクスプローラーの窓が閉じる（サインアウトし直せば消える見込み）。結合テストの後の手動確認では疑うこと
 - Windows のごみ箱は `\\?\` 付きのパスを受け付けず、入らないものを黙って完全に消すことがある。`PreDeleteItem` で止め、`PostDeleteItem` で移した先を確かめる
-- テストで利用者のゴミ箱を使わない。Linux は `XDG_DATA_HOME`、Windows は `RUSTTAGFS_NO_RECYCLE` で分ける（`common::isolate`）
+- テストや計測で、利用者のゴミ箱と `~/.cache/thumbnails` を使わない。Linux は `XDG_DATA_HOME` と `XDG_CACHE_HOME`、Windows は `RUSTTAGFS_NO_RECYCLE` で分ける（`common::isolate`）
+- Dolphin は、表示の大きさに合うフォルダのサムネイルしか使わない（倍率1の初期値なら `normal`、1.45なら `large`）
+- Dolphin は、画面の外の PNG の先頭を読む（APNG と見分けるため）。サムネイルがあっても防げない
 - 現行版の不具合（指示書13章）を引き継がない
 
 ### 7. 変更履歴（任意）

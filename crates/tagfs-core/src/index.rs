@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use crate::names::{self, fold};
+use crate::thumbs::Feed;
 use crate::tree::{PlaceId, Tree};
 use crate::{FolderId, Node};
 
@@ -238,6 +239,8 @@ pub struct Index {
     excluded: HashSet<TagId>,
     /// 複数のタグのフォルダから消えて、まだ伝えていない名前
     gone: Mutex<Vec<(PlaceId, Arc<str>)>>,
+    /// 変わった画像を、サムネイルを作る側へ知らせる
+    pub(crate) feed: Arc<Feed>,
 }
 
 impl Index {
@@ -339,6 +342,8 @@ impl Index {
             self.tree.rename_tag(&old.key(), &new);
         }
         self.link_tree();
+        let images = self.tag_folder(id).map_or(&[][..], |f| f.entries());
+        self.feed.changed(images.iter().map(|(_, id)| *id));
     }
 
     /// 画像が1枚もなくなったタグを消す。
@@ -353,6 +358,7 @@ impl Index {
         if let Some(i) = self.images.get_mut(&id) {
             i.size = size;
             i.mtime = mtime;
+            self.feed.changed([id]);
         }
     }
 
@@ -369,11 +375,13 @@ impl Index {
         }
         self.update_unions(id, old.as_ref(), Some(&image));
         self.images.insert(id, image);
+        self.feed.changed([id]);
     }
 
     pub fn remove(&mut self, id: ImageId) -> Option<Image> {
         let image = self.take(id)?;
         self.update_unions(id, Some(&image), None);
+        self.feed.changed([id]);
         Some(image)
     }
 
@@ -443,6 +451,7 @@ impl Index {
             });
             self.unions.insert(*p, union);
         }
+        self.feed.changed(self.images.keys().copied());
     }
 
     /// ツリーに書かれたタグを、番号に結び付ける。

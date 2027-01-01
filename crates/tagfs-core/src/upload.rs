@@ -499,6 +499,7 @@ impl Library {
     }
 
     fn create(self: &Arc<Self>, folder: FolderId, name: &str, process: u32, scratch: bool) -> Result<(Node, OpenFile)> {
+        self.index().feed.used();
         if self.lookup(Node::Folder(folder), name).is_some() {
             return Err(OpError::Exists);
         }
@@ -640,6 +641,7 @@ impl Library {
 
     /// 画像を開く。書き込み待ちなら、先に書き終える。
     pub fn open_file(self: &Arc<Self>, node: Node, write: bool, process: u32) -> Result<OpenFile> {
+        self.index().feed.used();
         let file = |node, image, upload| OpenFile {
             library: self.clone(),
             node,

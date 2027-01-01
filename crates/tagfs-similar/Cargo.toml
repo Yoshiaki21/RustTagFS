@@ -17,6 +17,7 @@ testimg = []
 [dependencies]
 image.workspace = true
 jxl-oxide.workspace = true
+moxcms.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
 

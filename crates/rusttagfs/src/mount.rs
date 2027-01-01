@@ -11,6 +11,7 @@ use tracing::error;
 
 use crate::config::Config;
 use crate::open::{announce, open_library, say};
+use crate::thumbs;
 
 pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), String> {
     let (source, mount_point) = check(source, mount_point)?;
@@ -63,6 +64,7 @@ pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), Str
         }
     });
     let cleaner = Cleaner::start(&library, config.trash.age());
+    let thumbs = thumbs::start(&library, &mount_point, &config.thumbnails);
     announce(&source, &mount_point, &report);
     let receiving = library.clone();
     std::thread::spawn(move || {
@@ -71,6 +73,9 @@ pub fn run(source: &Path, mount_point: &Path, config: &Config) -> Result<(), Str
         finished.send(result)
     });
     let result = wait.recv().unwrap_or(Ok(()));
+    if let Some(t) = thumbs {
+        t.finish();
+    }
     // 書き込み中のソフトだけは待つ。途中で切ると、そのデータが使えなくなる
     library.wait_uploads();
     library.close_uploads();

@@ -96,19 +96,27 @@ impl Library {
     /// 画像本体のハッシュ。記録があれば、それを使う。
     fn similar_hash(&self, id: ImageId) -> Result<[u8; 32]> {
         let image = self.index().image(id).cloned().ok_or(OpError::NotFound)?;
-        self.unchanged(&image)?;
+        self.image_hash(id, &image)?
+            .ok_or_else(|| OpError::Other("画像本体を比べられない形式です".into()))
+    }
+
+    /// 画像本体のハッシュ。記録がなければ計算して記録する。`image` の状態から変わっていればエラー。
+    /// 本体だけでは見分けられない形式（アニメーションPNGなど）では `None`。
+    pub fn image_hash(&self, id: ImageId, image: &Image) -> Result<Option<[u8; 32]>> {
+        self.unchanged(image)?;
         if let Some(h) = self.db().hash(id)? {
-            return Ok(h);
+            return Ok(Some(h));
         }
-        let hash = body_hash(&self.root().join(&image.path))?
-            .ok_or_else(|| OpError::Other("画像本体を比べられない形式です".into()))?;
-        self.unchanged(&image)?;
-        self.db().set_hash(id, &hash)?;
+        let hash = body_hash(&self.root().join(&image.path))?;
+        self.unchanged(image)?;
+        if let Some(h) = &hash {
+            self.db().set_hash(id, h)?;
+        }
         Ok(hash)
     }
 
     /// 索引にある状態のままか。
-    fn unchanged(&self, image: &Image) -> Result<()> {
+    pub fn unchanged(&self, image: &Image) -> Result<()> {
         let m = fs::metadata(self.root().join(&image.path))?;
         let now = (m.len(), mtime_nanos(&m).map_err(OpError::from)?);
         if now == (image.size, image.mtime) {

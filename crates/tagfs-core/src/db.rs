@@ -390,9 +390,23 @@ impl Db {
         Ok(())
     }
 
+    /// 記録のある、画像本体のハッシュ。
+    pub fn body_hash(&self, id: ImageId) -> Result<Option<[u8; 32]>> {
+        self.hash(id)
+    }
+
     pub(crate) fn hash(&self, id: ImageId) -> Result<Option<[u8; 32]>> {
         let mut q = self.conn.prepare_cached("SELECT body_hash FROM images WHERE id = ?1")?;
         Ok(q.query_row([id], |r| r.get(0)).optional()?.flatten())
+    }
+
+    /// 記録のある、画像本体のハッシュのすべて。
+    pub fn hashes(&self) -> Result<HashSet<[u8; 32]>> {
+        let mut q = self
+            .conn
+            .prepare("SELECT body_hash FROM images WHERE body_hash IS NOT NULL")?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub(crate) fn similar_known(&self) -> Result<Known> {

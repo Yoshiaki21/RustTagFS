@@ -8,7 +8,7 @@ use image::codecs::jpeg::JpegDecoder;
 use image::codecs::png::PngDecoder;
 use image::{DynamicImage, GrayAlphaImage, GrayImage, ImageDecoder, ImageError, RgbImage, RgbaImage};
 use jxl_oxide::frame::Encoding;
-use jxl_oxide::{JxlImage, JxlThreadPool, PixelFormat};
+use jxl_oxide::{EnumColourEncoding, JxlImage, JxlThreadPool, PixelFormat, RenderingIntent};
 
 use crate::{Picture, Pixels};
 
@@ -36,20 +36,37 @@ impl From<ImageError> for DecodeError {
 /// 1枚を1つのスレッドで処理するので、複数枚は呼び出し側で並列にする。
 pub fn decode(path: &Path) -> Result<Picture, DecodeError> {
     let mut file = BufReader::new(File::open(path)?);
+    match kind(&mut file)? {
+        Kind::Png => {
+            let decoder = PngDecoder::new(file)?;
+            if decoder.is_apng()? {
+                return Err(DecodeError::Animated);
+            }
+            Ok(picture(oriented(decoder)?, true))
+        }
+        Kind::Jpeg => Ok(picture(oriented(JpegDecoder::new(file)?)?, false)),
+        Kind::Jxl => jxl(file),
+    }
+}
+
+pub(crate) enum Kind {
+    Png,
+    Jpeg,
+    Jxl,
+}
+
+/// 中身から形式を決める。読む位置は始めに戻す。
+pub(crate) fn kind(file: &mut (impl Read + Seek)) -> Result<Kind, DecodeError> {
     let mut head = Vec::new();
     file.by_ref().take(8).read_to_end(&mut head)?;
     file.rewind()?;
-    if head.starts_with(b"\x89PNG") {
-        let decoder = PngDecoder::new(file)?;
-        if decoder.is_apng()? {
-            return Err(DecodeError::Animated);
-        }
-        Ok(picture(oriented(decoder)?, true))
+    Ok(if head.starts_with(b"\x89PNG") {
+        Kind::Png
     } else if head.starts_with(&[0xFF, 0xD8]) {
-        Ok(picture(oriented(JpegDecoder::new(file)?)?, false))
+        Kind::Jpeg
     } else {
-        jxl(file)
-    }
+        Kind::Jxl
+    })
 }
 
 fn oriented(mut decoder: impl ImageDecoder) -> Result<DynamicImage, DecodeError> {
@@ -73,27 +90,56 @@ fn picture(image: DynamicImage, lossless: bool) -> Picture {
     Picture { pixels, lossless }
 }
 
-/// 向きは `jxl-oxide` が反映する。JXL では、Exif の向きは表示に使わない決まりになっている。
-fn jxl(file: impl Read) -> Result<Picture, DecodeError> {
-    let broken = |e: Box<dyn std::error::Error + Send + Sync>| match e.downcast::<io::Error>() {
+type Cause = Box<dyn std::error::Error + Send + Sync>;
+
+fn broken(e: Cause) -> DecodeError {
+    match e.downcast::<io::Error>() {
         Ok(e) if e.kind() != io::ErrorKind::UnexpectedEof => DecodeError::Io(*e),
         Ok(e) => DecodeError::Broken(e.to_string()),
         Err(e) => DecodeError::Broken(e.to_string()),
-    };
-    let image = JxlImage::builder()
+    }
+}
+
+fn cut() -> DecodeError {
+    DecodeError::Broken("JXLの本体が途中で切れています".into())
+}
+
+fn open_jxl(file: impl Read) -> Result<JxlImage, DecodeError> {
+    JxlImage::builder()
         .pool(JxlThreadPool::none())
         .read(file)
-        .map_err(broken)?;
+        .map_err(broken)
+}
+
+/// 向きは `jxl-oxide` が反映する。JXL では、Exif の向きは表示に使わない決まりになっている。
+fn jxl(file: impl Read) -> Result<Picture, DecodeError> {
+    let image = open_jxl(file)?;
     let meta = &image.image_header().metadata;
     if meta.animation.is_some() {
         return Err(DecodeError::Animated);
     }
-    let cut = || DecodeError::Broken("JXLの本体が途中で切れています".into());
     if !image.is_loading_done() {
         return Err(cut());
     }
     let modular = image.frame_header(0).is_some_and(|f| f.encoding == Encoding::Modular);
     let lossless = !meta.xyb_encoded && modular;
+    Ok(picture(pixels(&image)?, lossless))
+}
+
+/// 最初の1枚を、できるだけ sRGB で展開する。直せない色なら、その色の情報も返す。
+pub(crate) fn render_jxl(file: impl Read) -> Result<(DynamicImage, Option<Vec<u8>>), DecodeError> {
+    let mut image = open_jxl(file)?;
+    if !image.is_loading_done() {
+        return Err(cut());
+    }
+    let icc = image.original_icc().is_some();
+    if !icc && !image.pixel_format().is_grayscale() {
+        image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
+    }
+    Ok((pixels(&image)?, icc.then(|| image.rendered_icc())))
+}
+
+fn pixels(image: &JxlImage) -> Result<DynamicImage, DecodeError> {
     let render = image.render_frame(0).map_err(broken)?;
     let mut stream = render.stream();
     let (width, height) = (stream.width(), stream.height());
@@ -108,5 +154,5 @@ fn jxl(file: impl Read) -> Result<Picture, DecodeError> {
             return Err(DecodeError::Broken("CMYKのJXLには対応していません".into()));
         }
     };
-    Ok(picture(image.ok_or_else(cut)?, lossless))
+    image.ok_or_else(cut)
 }

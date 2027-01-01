@@ -28,7 +28,9 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+flate2.workspace = true
 libc.workspace = true
+md-5.workspace = true
 signal-hook.workspace = true
 tagfs-fuse.workspace = true
 

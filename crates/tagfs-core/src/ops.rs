@@ -191,6 +191,7 @@ impl Library {
 
     /// `タグあり` にフォルダを作る。
     pub fn create_folder(&self, parent: Node, name: &str) -> Result<Node> {
+        self.index().feed.used();
         if parent != Node::Tagged {
             return Err(OpError::Denied);
         }
@@ -208,6 +209,7 @@ impl Library {
 
     /// タグフォルダを消す。中の画像からはタグが外れるだけで、画像は残る。
     pub fn remove_folder(&self, parent: Node, name: &str) -> Result<()> {
+        self.index().feed.used();
         match self.find(parent, name)? {
             Node::Folder(FolderId::Tag(id)) => self.remove_tag(id),
             Node::Image(..) | Node::Upload(_) => Err(OpError::NotFolder),
@@ -217,6 +219,7 @@ impl Library {
 
     /// 名前ではなく、開いたときに覚えたもので指定する削除。`Node::is_removable` が偽なら拒否する。
     pub fn remove_node(&self, node: Node) -> Result<()> {
+        self.index().feed.used();
         let mut now = self.resolve(node);
         if let Node::Upload(id) = now {
             if self.remove_upload(id)? {
@@ -284,6 +287,7 @@ impl Library {
 
     /// 画像を消す。タグフォルダではそのタグを外し、`タグなし` では元の画像をOSのゴミ箱へ移す。
     pub fn remove_file(&self, parent: Node, name: &str) -> Result<()> {
+        self.index().feed.used();
         let node = loop {
             match self.find(parent, name)? {
                 // 確定と重なったら、確定した後の画像として調べ直す
@@ -429,6 +433,7 @@ impl Library {
 
     /// 移動と改名。`(元のフォルダ, 名前)` を `(先のフォルダ, 新しい名前)` にする。
     pub fn rename(&self, from: Node, name: &str, to: Node, new_name: &str) -> Result<()> {
+        self.index().feed.used();
         let source = loop {
             match self.find(from, name)? {
                 Node::Upload(id) => {
@@ -445,6 +450,7 @@ impl Library {
     /// 名前ではなく、開いたときに覚えたもので指定する移動と改名。
     /// 書き込み中のファイルは、`replace` が真のときだけ、既にあるものと置き換える（上書き保存になる）。
     pub fn rename_node(&self, source: Node, to: Node, new_name: &str, replace: bool) -> Result<()> {
+        self.index().feed.used();
         let mut now = self.resolve(source);
         if let Node::Upload(id) = now {
             let other = self.lookup(to, new_name).map(|n| self.resolve(n));

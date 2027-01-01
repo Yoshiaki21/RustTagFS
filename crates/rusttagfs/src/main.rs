@@ -18,6 +18,8 @@ mod recycle;
 mod session;
 mod similar;
 mod system;
+#[cfg(not(windows))]
+mod thumbs;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

@@ -25,6 +25,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 jiff = "0.2"
 jxl-oxide = { version = "0.12", default-features = false }
 libc = "0.2"
+md-5 = "0.10"
+# image が使っているものと同じ
+moxcms = "0.8"
 notify = "9.0"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
@@ -63,4 +66,5 @@ jxl-grid = { opt-level = 2 }
 jxl-modular = { opt-level = 2 }
 jxl-render = { opt-level = 2 }
 jxl-vardct = { opt-level = 2 }
+moxcms = { opt-level = 2 }
 zune-jpeg = { opt-level = 2 }

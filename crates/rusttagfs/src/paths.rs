@@ -41,6 +41,14 @@ pub fn data_dir(source: &Path) -> Result<PathBuf, String> {
     Ok(base("LOCALAPPDATA")?.join(&hash[..16]))
 }
 
+/// ほかのソフトとも共有する、消えてもよいものの置き場所。
+#[cfg(not(windows))]
+pub fn cache_home() -> Result<PathBuf, String> {
+    absolute("XDG_CACHE_HOME")
+        .or_else(|| Some(absolute("HOME")?.join(".cache")))
+        .ok_or_else(|| "環境変数 HOME が設定されていません".into())
+}
+
 pub fn config_file() -> Result<PathBuf, String> {
     #[cfg(not(windows))]
     let dir = base("XDG_CONFIG_HOME", ".config")?;
